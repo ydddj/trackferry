@@ -32,7 +32,48 @@ public sealed partial class TrackTableView : UserControl
         InitializeComponent();
         TracksListView.ItemsSource = ViewModel.DisplayedTracks;
         SizeChanged += OnViewSizeChanged;
+        Loaded += (_, _) =>
+        {
+            _services.MvTracks.Changed -= MarkMvs;
+            _services.MvTracks.Changed += MarkMvs;
+            MarkMvs();
+        };
+        Unloaded += (_, _) => _services.MvTracks.Changed -= MarkMvs;
     }
+
+    private bool _picking;
+
+    /// <summary>选了好几首时是在挑歌，小标先收起来。</summary>
+    private void OnTracksSelectionChanged(object sender, SelectionChangedEventArgs args)
+    {
+        var picking = TracksListView.SelectedItems.Count > 1;
+        if (picking == _picking) return;
+        _picking = picking;
+        MarkMvs();
+    }
+
+    /// <summary>清单变了，把已经在屏幕上的行重新标一遍；其余的滚到时再标。</summary>
+    private void MarkMvs()
+    {
+        if (TracksListView.ItemsPanelRoot is not Panel panel) return;
+        foreach (var child in panel.Children)
+            if (child is ListViewItem { ContentTemplateRoot: { } root } row && TracksListView.ItemFromContainer(row) is TrackItem track) MarkMv(root, track);
+    }
+
+    private void MarkMv(DependencyObject root, TrackItem track)
+    {
+        if (FindDescendant<Button>(root, "RowMvMark") is { } mark)
+            MvMark.Apply(mark, track, !_picking && _services.MvTracks.Has(track.Id));
+    }
+
+    private void OnRowMvClick(object sender, RoutedEventArgs e)
+    {
+        if (!_picking && sender is FrameworkElement { DataContext: TrackItem track } && _services.MvTracks.Has(track.Id))
+            _services.MainWindow?.OpenMv(track);
+    }
+
+    private void OnRowMvTapped(object sender, TappedRoutedEventArgs e) => e.Handled = true;
+    private void OnRowMvDoubleTapped(object sender, DoubleTappedRoutedEventArgs e) => e.Handled = true;
 
     public void BindTracks(IReadOnlyList<TrackItem> tracks, string? playlistId = null, bool ordered = false)
     {
@@ -128,6 +169,7 @@ public sealed partial class TrackTableView : UserControl
                 var srcKey = track.EffectiveSourceKey;
                 srcIcon.SetSource(track.IsMissing ? null : srcKey, track.Origin, size: 13);
             }
+            MarkMv(root, track);
         }
     }
 
@@ -241,6 +283,7 @@ public sealed partial class TrackTableView : UserControl
 
     private async void OnListDoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
     {
+        if (MvMark.FromButton(e.OriginalSource, TracksListView)) return;
         // 禁用行不会改变旧选区，必须以实际双击的行决定播哪一首。
         if (e.OriginalSource is FrameworkElement { DataContext: TrackItem { CanPlay: true } selected })
         {
@@ -282,6 +325,13 @@ public sealed partial class TrackTableView : UserControl
         var playNow = new MenuFlyoutItem { Text = selected.Count > 1 ? $"立即播放已选 {selected.Count} 首" : "立即播放" };
         playNow.Click += async (_, _) => await _services.PlaybackStore.PlayQueueAsync(selected, 0, SourcePlaylistId, ordered: _sourceOrdered);
         flyout.Items.Add(playNow);
+
+        if (selected.Count == 1 && _services.MvTracks.Has(primary.Id))
+        {
+            var watch = new MenuFlyoutItem { Text = "看 MV" };
+            watch.Click += (_, _) => _services.MainWindow?.OpenMv(primary);
+            flyout.Items.Add(watch);
+        }
 
         var playNext = new MenuFlyoutItem { Text = "下一首播放" };
         playNext.Click += async (_, _) =>

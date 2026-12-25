@@ -10,6 +10,7 @@ import { Sheet } from '../components/Sheet';
 import { SourceIcon } from '../components/SourceIcon';
 import { length } from '../copy';
 import { localPlayer } from '../experience';
+import { listedHere, trackHere } from '../here';
 import { QueueButton } from '../local-player/PlayerTools';
 import { href, type Place } from '../nav';
 import { coverURL } from '../stage/art';
@@ -868,7 +869,7 @@ export function FoldersPage({ folderId, devices, navigate }: { folderId?: string
   if (!tree && !error) {
     return (
       <article className="folders-page">
-        <div className="folders-topbar">
+        <div className="folders-topbar"><span className="row-title" aria-hidden="true">文件夹</span>
           <a className="folders-back" href={href({ page: 'library' })} onClick={(e) => { e.preventDefault(); navigate({ page: 'library' }); }}>← 曲库</a>
         </div>
         <FolderStageSkeleton />
@@ -879,7 +880,7 @@ export function FoldersPage({ folderId, devices, navigate }: { folderId?: string
   if (tree && !tree.enabled) {
     return (
       <article className="folders-page">
-        <div className="folders-topbar">
+        <div className="folders-topbar"><span className="row-title" aria-hidden="true">文件夹</span>
           <a className="folders-back" href={href({ page: 'library' })} onClick={(e) => { e.preventDefault(); navigate({ page: 'library' }); }}>← 曲库</a>
         </div>
         <Notice tone="warn" title="文件夹视图已在设置中关闭">
@@ -892,7 +893,7 @@ export function FoldersPage({ folderId, devices, navigate }: { folderId?: string
   if (tree && !tree.available) {
     return (
       <article className="folders-page">
-        <div className="folders-topbar">
+        <div className="folders-topbar"><span className="row-title" aria-hidden="true">文件夹</span>
           <a className="folders-back" href={href({ page: 'library' })} onClick={(e) => { e.preventDefault(); navigate({ page: 'library' }); }}>← 曲库</a>
         </div>
         <Notice tone="warn" title="当前曲库还没有可用于构建目录树的路径信息">
@@ -928,7 +929,7 @@ export function FoldersPage({ folderId, devices, navigate }: { folderId?: string
 
   return (
     <article className="folders-page">
-      <div className="folders-topbar">
+      <div className="folders-topbar"><span className="row-title" aria-hidden="true">文件夹</span>
         <div className="folders-topbar-left">
           <a
             className="folders-back"
@@ -969,9 +970,9 @@ export function FoldersPage({ folderId, devices, navigate }: { folderId?: string
             <FolderGlyph open={sidebarOpen} size={14} />
             {sidebarOpen ? '收起目录树' : '目录树'}
           </button>
-          <button type="button" className="folders-toggle-btn folders-mobile-tree-btn" onClick={() => setMobileTreeOpen(true)}>
+          <button type="button" className="folders-toggle-btn folders-mobile-tree-btn" aria-label="目录树" onClick={() => setMobileTreeOpen(true)}>
             <FolderGlyph open size={14} />
-            目录树
+            <span>目录树</span>
           </button>
           {localPlayer() ? <QueueButton /> : <PlaybackTarget devices={devices} />}
         </div>
@@ -1115,7 +1116,13 @@ export function FoldersPage({ folderId, devices, navigate }: { folderId?: string
                   </div>
                   <span className="folder-play-primary">
                     <Play
-                      what={{ ...resumePlay, start: detail.resume.track_id, ref: detail.resume.ref, at: detail.resume.position_ms }}
+                      what={{
+                        ...resumePlay,
+                        start: detail.resume.track_id,
+                        ref: detail.resume.ref,
+                        at: detail.resume.position_ms,
+                        song: resumeTrack ? trackHere(resumeTrack) : detail.resume.track_id ? listedHere({ id: detail.resume.track_id, title: detail.resume.title, artist: '', duration_ms: 0 }) : undefined,
+                      }}
                       title={`继续播放 ${detail.resume.title}`}
                       devices={devices}
                       label="继续播放"

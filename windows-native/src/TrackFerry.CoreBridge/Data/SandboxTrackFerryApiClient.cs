@@ -54,6 +54,7 @@ public sealed partial class SandboxTrackFerryApiClient : ITrackFerryApiClient
     public string BaseUrl => "sandbox://trackferry-local";
 
     public event EventHandler<CommandFlowRecord>? LiveFlowReceived;
+    public event EventHandler? LiveConnected { add { } remove { } } // 没有真的连接，不会断
 
     public SandboxTrackFerryApiClient()
     {
@@ -203,6 +204,12 @@ public sealed partial class SandboxTrackFerryApiClient : ITrackFerryApiClient
         if (idx < 0) return Task.FromResult(new ApiActionResult(false, "未找到该音箱。"));
         _speakers[idx] = _speakers[idx] with { Mode = mode };
         return Task.FromResult(new ApiActionResult(true, $"已将「{_speakers[idx].Name}」接入模式切换为 {mode}。"));
+    }
+
+    public Task<ApiActionResult> DeleteSpeakerAsync(string deviceId, CancellationToken ct = default)
+    {
+        var removed = _speakers.RemoveAll(s => s.DeviceId == deviceId && !s.InAccount) > 0;
+        return Task.FromResult(removed ? new ApiActionResult(true, "已删除这台音箱。") : new ApiActionResult(false, "这台音箱还在小米账号里，不能删除。"));
     }
 
     public Task<ApiActionResult> UpdateSpeakerHushAsync(string deviceId, string hushMode, CancellationToken ct = default)
@@ -442,8 +449,8 @@ public sealed partial class SandboxTrackFerryApiClient : ITrackFerryApiClient
 
     public Task<SongTech?> GetSongTechAsync(string trackId, CancellationToken ct = default) => Task.FromResult<SongTech?>(null);
 
-    public Task<IReadOnlyList<CommandFlowRecord>> GetRecentFlowsAsync(CancellationToken ct = default)
-        => Task.FromResult<IReadOnlyList<CommandFlowRecord>>(_flows.ToList());
+    public Task<FlowReading> GetRecentFlowsAsync(CancellationToken ct = default)
+        => Task.FromResult(new FlowReading(_flows.ToList(), true, true));
 
     public Task<CommandFlowRecord> SimulateVoiceCommandAsync(string deviceId, string spokenText, CancellationToken ct = default)
     {

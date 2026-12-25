@@ -26,6 +26,15 @@ import javax.net.ssl.X509TrustManager
 
 private const val API = "api/tv/v1"
 internal const val MEDIA_ORIGIN = "https://trackferry.invalid/$API/audio"
+/** MV 的假地址；真的服务器和令牌在 [NasConnection.mv] 里才换上。 */
+internal fun mvUrl(track: Long, video: Long) = "https://trackferry.invalid/$API/mv/$track/stream?v=$video"
+/** 只认 [mvUrl] 写出来的那一种，取出歌曲和视频编号；别的地址都是 null。 */
+internal fun mvOf(url: HttpUrl): Pair<Long, Long>? {
+    if (url.host != "trackferry.invalid") return null
+    val track = Regex("/$API/mv/([1-9][0-9]{0,17})/stream").matchEntire(url.encodedPath)?.groupValues?.get(1)?.toLong() ?: return null
+    val video = url.queryParameter("v")?.takeIf { it.matches(Regex("[1-9][0-9]{0,17}")) }?.toLong() ?: return null
+    return if (url.querySize == 1) track to video else null
+}
 internal data class Server(val address: HttpUrl, val name: String, val pin: String, val web: Boolean = false)
 internal data class TvLink(
     val server: Server,
@@ -328,6 +337,7 @@ internal class NasConnection(val link: TvLink) {
     // 只在同一连接的首页和播放页间复用，不同服务器的曲目编号可以相同。
     val lyricCache = LruCache<String, TrackLyrics>(16)
     val techCache = LruCache<String, TvTech>(20)
+    val commentCache = LruCache<String, TvComments>(8)
     private val art = object : LruCache<String, Bitmap>(28 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap) = value.allocationByteCount
     }
@@ -808,6 +818,31 @@ internal class NasConnection(val link: TvLink) {
         )
     }
 
+    /** 哪些歌有 MV。[tag] 是上次的 ETag，没变时返回 null；旧服务端没有这个接口，当作一首都没有。 */
+    fun mvTracks(tag: String): Pair<String, Set<Long>>? {
+        val request = Request.Builder().url(link.server.address.newBuilder().addPathSegments("$API/mv").build())
+            .header("Authorization", "Bearer ${link.token}")
+        if (tag.isNotEmpty()) request.header("If-None-Match", tag)
+        return http.newCall(request.build()).execute().use { response ->
+            if (response.code == 304) return null
+            if (response.code == 404) return "" to emptySet()
+            if (!response.isSuccessful) throw TvHttpError(response.code, "服务器暂不可用（${response.code}）")
+            val ids = JSONObject(response.peekBody(8L * 1024 * 1024).string()).optJSONArray("tracks")
+            response.header("ETag").orEmpty() to if (ids == null) emptySet() else HashSet<Long>(ids.length() * 2).apply { for (i in 0 until ids.length()) add(ids.getLong(i)) }
+        }
+    }
+    /** 一首歌的 MV，第一个是默认的。 */
+    fun mvs(track: Long): List<MvItem> = get("mv/$track").optJSONArray("items").objects().map {
+        MvItem(it.getLong("id"), it.optString("name"), it.optString("container"), it.optString("video"), it.optString("audio"),
+            it.optInt("width"), it.optInt("height"), it.optLong("duration_ms"))
+    }
+    private val videoHttp by lazy { http.newBuilder().readTimeout(20, TimeUnit.SECONDS).build() }
+    fun mv(request: Request): Call {
+        val (track, video) = mvOf(request.url) ?: throw IOException("不支持的视频地址")
+        val url = link.server.address.newBuilder().addPathSegments("$API/mv/$track/stream").addQueryParameter("v", video.toString()).build()
+        return videoHttp.newCall(request.newBuilder().url(url).header("Authorization", "Bearer ${link.token}").build())
+    }
+
     /** 在线音源取流可能需等待上游解析，给音频专用客户端更宽裕的读超时且独立于普通接口。 */
     private val audioHttp by lazy { http.newBuilder().readTimeout(35, TimeUnit.SECONDS).build() }
 
@@ -896,8 +931,12 @@ internal object NasPlayback {
     val revoked = MutableStateFlow(false)
     val remoteSelection = MutableStateFlow<String?>(null)
     val relocated = MutableStateFlow<NasConnection?>(null)
+    /** 开着 MV 时，遥控发来的暂停也要告诉它。 */
+    var pauseMv: (() -> Unit)? = null
     val calls = Call.Factory { request ->
         if (request.url.host != "trackferry.invalid" || request.url.encodedPath != "/$API/audio") throw IOException("不支持的音频地址")
         (connection ?: throw IOException("电视尚未连接曲库")).audio(request)
     }
+    /** MV 单独一个口子，只放行 [mvUrl] 那种地址；放歌的 [calls] 仍然只取 /audio。 */
+    val videos = Call.Factory { request -> (connection ?: throw IOException("电视尚未连接曲库")).mv(request) }
 }

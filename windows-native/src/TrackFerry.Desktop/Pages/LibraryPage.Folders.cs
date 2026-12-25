@@ -7,6 +7,7 @@ using global::Windows.Foundation;
 using TrackFerry.CoreBridge.Data;
 using TrackFerry.CoreBridge.State;
 using TrackFerry.CoreBridge.Models;
+using TrackFerry.Desktop.Controls;
 using TrackFerry.Desktop.Services;
 
 namespace TrackFerry.Desktop.Pages;
@@ -932,6 +933,7 @@ public sealed partial class LibraryPage
         FolderPickBtn.Content = select ? "取消" : "多选";
         FolderAddBtn.Visibility = select ? Visibility.Visible : Visibility.Collapsed;
         FolderPickAllBtn.Visibility = FolderAddBtn.Visibility;
+        MarkFolderMvs();
     }
 
     private async void OnFolderAddClick(object sender, RoutedEventArgs args)
@@ -950,6 +952,41 @@ public sealed partial class LibraryPage
         if (FindDescendant<Image>(root, "FolderTrackCover") is { } image)
             image.Source = !args.InRecycleQueue && args.Item is TrackItem track
                 ? BrandAssets.CoverFor(track.CoverUri, track.AlbumTitle, args.ItemIndex) : null;
+        if (!args.InRecycleQueue && args.Item is TrackItem shown) MarkFolderMv(root, shown);
+    }
+
+    /// <summary>有 MV 的歌带小标；多选时收起。</summary>
+    private void MarkFolderMvs()
+    {
+        if (FolderTracksList.ItemsPanelRoot is not Panel panel) return;
+        foreach (var child in panel.Children)
+            if (child is ListViewItem { ContentTemplateRoot: { } root } row && FolderTracksList.ItemFromContainer(row) is TrackItem track) MarkFolderMv(root, track);
+    }
+
+    private void MarkFolderMv(DependencyObject root, TrackItem track)
+    {
+        if (FindDescendant<Button>(root, "FolderMvMark") is { } mark)
+            MvMark.Apply(mark, track, FolderTracksList.SelectionMode == ListViewSelectionMode.None && _services.MvTracks.Has(track.Id));
+    }
+
+    private void OnFolderMvClick(object sender, RoutedEventArgs args)
+    {
+        if (FolderTracksList.SelectionMode == ListViewSelectionMode.None &&
+            sender is FrameworkElement { DataContext: TrackItem track } &&
+            _services.MvTracks.Has(track.Id))
+            _services.MainWindow?.OpenMv(track);
+    }
+
+    private void OnFolderMvTapped(object sender, Microsoft.UI.Xaml.Input.TappedRoutedEventArgs args) => args.Handled = true;
+    private void OnFolderMvDoubleTapped(object sender, Microsoft.UI.Xaml.Input.DoubleTappedRoutedEventArgs args) => args.Handled = true;
+
+    private void OnFolderTrackRightTapped(object sender, Microsoft.UI.Xaml.Input.RightTappedRoutedEventArgs args)
+    {
+        if (FolderTracksList.SelectionMode != ListViewSelectionMode.None || !_services.MvTracks.Has(((args.OriginalSource as FrameworkElement)?.DataContext as TrackItem)?.Id)) return;
+        var track = (TrackItem)((FrameworkElement)args.OriginalSource).DataContext;
+        var watch = new MenuFlyoutItem { Text = "看 MV" };
+        watch.Click += (_, _) => _services.MainWindow?.OpenMv(track);
+        new MenuFlyout { Items = { watch } }.ShowAt(FolderTracksList, args.GetPosition(FolderTracksList));
     }
 
     private async void OnFolderTrackClicked(object sender, ItemClickEventArgs args)

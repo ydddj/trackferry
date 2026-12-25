@@ -22,7 +22,8 @@ public sealed class LrcParserTests
 
         Assert.False(doc.IsInstrumental);
         Assert.True(doc.HasWordTiming);
-        Assert.Equal(150, doc.OffsetMs);
+        Assert.Equal(50, doc.OffsetMs);
+        Assert.Equal(TimeSpan.FromMilliseconds(900), doc.Lines[0].StartTime);
         Assert.Equal(2, doc.Lines.Count);
         Assert.Equal("潮水声", doc.Lines[0].Text);
         Assert.Equal("Sound of the tide", doc.Lines[0].Translation);
@@ -83,5 +84,45 @@ public sealed class LrcParserTests
         Assert.Equal("第二句", doc.Lines[1].Text);
         Assert.True(doc.Lines[0].StartTime < TimeSpan.Zero);
         Assert.Equal(-1, LrcParser.FindActiveLineIndex(doc, TimeSpan.FromSeconds(10)));
+    }
+
+    public static TheoryData<string, string, int, string> SharedProgress()
+    {
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (!Directory.Exists(Path.Combine(root.FullName, "native-core"))) root = root.Parent!;
+        var data = new TheoryData<string, string, int, string>();
+        foreach (var row in File.ReadLines(Path.Combine(root.FullName, "native-core", "testdata", "lyrics_progress.tsv")))
+        {
+            var fields = row.Split('\t');
+            data.Add(fields[0], fields[1].Replace("\\n", "\n"), int.Parse(fields[2]), fields[3]);
+        }
+        return data;
+    }
+
+    [Theory]
+    [MemberData(nameof(SharedProgress))]
+    public void ProgressFollowsSharedCases(string name, string raw, int index, string probes)
+    {
+        var doc = LrcParser.Parse(name, raw);
+        foreach (var probe in probes.Split('|').Select(value => value.Split('=')))
+        {
+            var actual = LrcParser.ComputeLineProgress(
+                doc.Lines[index], TimeSpan.FromMilliseconds(int.Parse(probe[0])), doc.OffsetMs);
+            var expected = double.Parse(probe[1], System.Globalization.CultureInfo.InvariantCulture);
+            Assert.True(Math.Abs(actual - expected) < 0.001, $"{name}@{probe[0]}：{actual:F4}，应为 {expected}");
+        }
+    }
+
+    [Fact]
+    public void EmbeddedOffsetIsBakedIntoLinesAndNotAddedToUserOffset()
+    {
+        const string raw = "[offset:+500]\n[00:02.000]第一句\n[00:05.000]第二句";
+        var first = LrcParser.Parse("trk", raw, null, userOffsetMs: 0);
+        Assert.Equal(0, first.OffsetMs);
+        Assert.Equal(TimeSpan.FromMilliseconds(1500), first.Lines[0].StartTime);
+
+        var second = LrcParser.Parse("trk", raw, null, userOffsetMs: 500);
+        Assert.Equal(500, second.OffsetMs);
+        Assert.Equal(TimeSpan.FromMilliseconds(1500), second.Lines[0].StartTime);
     }
 }

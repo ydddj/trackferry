@@ -17,6 +17,9 @@ public interface ITrackFerryApiClient : IDisposable
     /// </summary>
     event EventHandler<CommandFlowRecord>? LiveFlowReceived;
 
+    /// <summary>实时连接接通了，断开后重连上也算；在这次带来的流转之前发出。</summary>
+    event EventHandler? LiveConnected;
+
     // 1. 会话与认证
     Task<ServerSessionInfo> GetSessionAsync(CancellationToken ct = default);
     Task<ApiActionResult> LoginAsync(string password, CancellationToken ct = default);
@@ -26,6 +29,7 @@ public interface ITrackFerryApiClient : IDisposable
     Task<IReadOnlyList<SpeakerDevice>> GetSpeakersAsync(CancellationToken ct = default);
     Task<ApiActionResult> SyncSpeakersFromXiaomiAsync(CancellationToken ct = default);
     Task<ApiActionResult> UpdateSpeakerModeAsync(string deviceId, string mode, CancellationToken ct = default);
+    Task<ApiActionResult> DeleteSpeakerAsync(string deviceId, CancellationToken ct = default);
     Task<ApiActionResult> UpdateSpeakerHushAsync(string deviceId, string hushMode, CancellationToken ct = default);
     Task<ApiActionResult> UpdateSpeakerMp3Async(string deviceId, bool losslessToMp3, CancellationToken ct = default);
     Task<ApiActionResult> UpdateSpeakerCoverAudioIdAsync(string deviceId, string coverAudioId, CancellationToken ct = default);
@@ -78,7 +82,9 @@ public interface ITrackFerryApiClient : IDisposable
         => Task.FromResult(new ApiActionResult(false, "未取得源设备的播放记录"));
 
     // 5. 实时流转与点歌记录
-    Task<IReadOnlyList<CommandFlowRecord>> GetRecentFlowsAsync(CancellationToken ct = default);
+    Task<FlowReading> GetRecentFlowsAsync(CancellationToken ct = default);
+    /// <summary>一台音箱更早放过的歌，展开连播时读。</summary>
+    Task<IReadOnlyList<CommandFlowRecord>?> GetSpeakerSongsAsync(string deviceId, CancellationToken ct = default) => Task.FromResult<IReadOnlyList<CommandFlowRecord>?>([]);
 
     /// <summary>读一首歌的真实音质；曲库歌传数字编号，在线歌传在线键。读不到返回 null。</summary>
     Task<SongTech?> GetSongTechAsync(string trackId, CancellationToken ct = default);

@@ -5,7 +5,7 @@
 这里是管理页使用的 JSON 接口，脚本也能调用。接口可能随版本调整。
 
 - **接客户端**　[鉴权与角色](#鉴权与角色) · [安卓和 Windows 契约](openapi-client-v1.yaml) · [电视](#android-tv) · [连接地址](#在家和在外的地址)
-- **控制播放**　[点歌与音箱](#点歌与音箱) · [曲库与音源](#曲库与音源) · [列表与榜单](#列表与榜单) · [电视遥控与投放](#电视遥控与投放)
+- **控制播放**　[点歌与音箱](#点歌与音箱) · [曲库与音源](#曲库与音源) · [MV](#mv) · [播放会话](#播放会话) · [列表与榜单](#列表与榜单) · [电视遥控与投放](#电视遥控与投放)
 - **做自动化**　[事件推送](#事件推送) · [推送音频](#推送音频) · [Home Assistant](homeassistant.md#接口) · [音乐闹钟](#音乐闹钟)
 
 ## 播放体验
@@ -64,21 +64,22 @@
 | `PATCH /api/commands/{id}` | 标注小爱当时的反应 |
 | `POST /api/route/try` `{"text":"播放晴天"}` | 试一句，不出声 |
 | `GET /api/intent` · `POST /api/intent` | 说法示例；解释一句话 |
-| `GET /api/devices` · `POST /api/devices/sync` · `PATCH /api/devices/{id}` | 音箱列表、同步、改模式、别名，或压住小爱的方式 `{"hush":"normal\|strong\|wait"}` |
+| `GET /api/devices` · `POST /api/devices/sync` · `PATCH /api/devices/{id}` | 音箱列表、同步、改模式、别名，或压住小爱的方式 `{"hush":"normal\|strong\|wait"}`。`in_account` 为 `false` 的音箱，`presence` 固定为 `offline`、`mode` 固定为 `off`，原来的设置仍保存在服务端。`deletable` 为 `true` 时可以删除：已不在账号中，或最近一次同步时小米返回的列表是空的。同步没读到音箱时也回 200，结果看 `sync.outcome`：`ok`、`empty`、`relink_required`、`error` |
+| `DELETE /api/devices/{id}` | 删除一台已不在账号中的音箱，连同它的设置、闹钟和立体声组合，仅管理员。删除前会重新向小米核对一次。成功返回 204；没有这台返回 404 `no_device`；还在账号里返回 409 `in_account`；小米账号没登录或已失效时没法核对，早已不在账号中的照样删除，其余返回 409 `not_checked`；没读到列表返回 502 `not_checked`。不成功时什么都不改 |
 | `POST /api/devices/{id}/takeover-test` | 接管测试，会出声 |
 | `GET·POST /api/devices/{id}/control` | 播放状态与音量；控制：`{"action":"play\|pause\|stop\|next\|previous\|wake"}`、`{"action":"volume","volume":35}`、`{"action":"seek","position":毫秒,"run_id":播放记录ID}` 或 `{"action":"mode","mode":"loop\|shuffle\|one"}`。`run_id` 可选，控制端应传当前记录 ID；换歌后该定位返回 409。成功返回 204；播放中的定位要等音箱回读，暂停中的定位留到恢复播放时生效 |
-| `GET·POST /api/devices/{id}/queue` | 播放列表；点一首放、移出 |
-| `POST /api/devices/{id}/play` | `source` 支持 `favorites`、`playlist`、`artist`、`album`、`picks`、`track`、`online`、`songs`。`songs` 是一串在线歌按给的顺序放（搜索在线音源时按歌手、按专辑分出的一组）：`songs` 为 `[{key,title,artist}]`（最多 300 首），`list` 是列表名，`start` 是从第几首（0 起）开始，放完从头循环，不接随机。`id` 为歌单、专辑或线上歌曲，`name` 为歌手（专辑加 `order: "title"` 按歌名排，默认按曲目号），`track_ids` 为本次“随手翻到的”列表（最多 12 首）。列表可用 `track_id` 指定从哪首开始，`track` 用 `track_id` 指定单曲。单曲可用 `next: true` 排到下一首，曲库歌曲也可用 `last: true` 放到队尾。成功时若接替了另一台设备点的歌，返回里带 `took`（那台设备的名字）；队列里的 `by` 是点这首的设备名。 |
+| `GET·POST /api/devices/{id}/queue` | 播放列表；点一首放、移出。`GET` 的 `songs` 是“接下来”的一段，最多 60 首，`from` 指定从第几首（0 起）开始，`left` 是这段之后还有多少首 |
+| `POST /api/devices/{id}/play` | `source` 支持 `favorites`、`playlist`、`artist`、`album`、`folder`、`library`、`picks`、`track`、`online`、`songs`。`songs` 是一串在线歌按给的顺序放（搜索在线音源时按歌手、按专辑分出的一组）：`songs` 为 `[{key,title,artist}]`（最多 300 首），`list` 是列表名，`start` 是从第几首（0 起）开始，放完从头循环，不接随机。`id` 为歌单、专辑或线上歌曲，`name` 为歌手（专辑加 `order: "title"` 按歌名排，默认按曲目号），`track_ids` 为本次“随手翻到的”列表（最多 12 首）。`library` 是整个曲库，`order` 为 `added`（最近收录，默认）或 `name`。列表留在服务端，不限首数。列表可用 `track_id` 指定从哪首开始，`track` 用 `track_id` 指定单曲。单曲可用 `next: true` 排到下一首，曲库歌曲也可用 `last: true` 放到队尾。成功时若接替了另一台设备点的歌，返回里带 `took`（那台设备的名字）；队列里的 `by` 是点这首的设备名。 |
 | `GET·PUT /api/playing` `{"single":true,"pool":"library","hours":3}` | 连续播放的设置：`single` 点的歌放完是否随机接上，`pool` 为 `library` 或 `favorites`，`hours` 为 0 不限；没写的不变 |
 | `GET·PUT /api/listening` | 听歌识别：要不要读音箱的对话、多久读一次、没人说话时放慢、睡眠时段等，见[听歌识别](usage.md#听歌识别)；没写的不变 |
-| `GET·POST /api/devices/{id}/handoff` · `POST /api/devices/{id}/handoff/pause` | 音箱和电视、本机之间接力：取这台音箱现在的列表和进度；把列表接到这台音箱；接过去后暂停原来那次播放 |
+| `GET·POST /api/devices/{id}/handoff` · `POST /api/devices/{id}/handoff/pause` | 音箱和电视、本机之间接力：取这台音箱现在的列表和进度；把列表接到这台音箱；接过去后暂停原来那次播放。列表超过 20,000 首时不给整份，返回 `whole: false`：加 `relay=1`，`items`、`tracks` 里只有正在放的那首；不加时两者为空、`index` 为 -1，正在放的那首写在 `current`，只用来显示，不能当整份接走。接这种列表时，用 `from` 代替 `items`；接本设备自己的[播放会话](#播放会话)时给 `{"session":"编号"}`；接别的输出时给：`{"output":"音箱ID 或 tv:设备ID","run_id":播放记录ID}`，来源是投屏时改传 `revision` 和 `entry`，可用 `swap` 换掉正在放的那首；来源已经换歌返回 409 `moved` |
 | `GET·PUT /api/voice-format` `{"mode":"mp3\|lossless\|custom","order":[…]}` | 点歌时同一录音先放哪种格式（管理员）。`custom` 时 `order` 必须正好是 `mp3`、`lossless`、`aac_ogg`、`hires` 四类；返回 `mp3_speakers` 是会转 MP3、不受这项影响的音箱 |
 | `GET·PUT /api/intent/non-music` `{"words":["米小圈"]}` | 非音乐放行词：返回 `builtin`、`custom` 和上限 `max`（200 个，每个最多 32 字）。修改需要管理员 |
 | `GET·POST /api/stereo` · `DELETE /api/stereo/{id}` | 立体声组合（管理员）：`lead_device_id` 主推、`peer_device_id` 配对、`play_api`（`url`、`music_type`、`music`）、`verified`。确认启用前必须选定 `play_api`；音箱已在别的组合里返回 `409 stereo_conflict` |
 | `POST /api/stereo/test` `{"device_id":"","peer_device_id":"","play_api":"url","source":"stereo_tone\|library"}` | 用指定的推流方式试听，会出声 |
-| `GET /api/takeover/runs?limit=` | 接管经过 |
+| `GET /api/takeover/runs?limit=&device_id=&keep_requests=1` | 最近 `limit` 条接管经过，新的在前。`song.auto` 为 `true` 的是音箱自己接着放的，插播的歌不算；升级前的记录没有这个字段。带 `keep_requests=1` 时，自己接着放的最多占一半，其他的不够时才多给，口令和手动点歌不会被挤出去。带 `device_id` 时只给这台音箱最近的，`keep_requests` 不起作用 |
 | `GET /api/observer` | 监听状态 |
-| `GET /api/live` | 实时事件（SSE）：`hello` 全量，`flow` 一条点歌的变化（从网页送来的带 `by`，点歌设备的名字），`pulse` 一次监听 |
+| `GET /api/live` | 实时事件（SSE）：`hello` 初始快照，`flow` 一条点歌的变化（从网页送来的带 `by`，点歌设备的名字；音箱自己接着放的带 `auto`），`pulse` 一次监听。与 `/api/client/v1/live` 一样，只有管理员收到口令和查找经过，普通成员从 `run.song` 和 `player` 读取歌曲和进度 |
 
 ### 传声
 
@@ -128,7 +129,8 @@
 | `GET /api/library/servers` | Navidrome、Jellyfin、Emby 的连接状态（不含令牌）和曲库来源 |
 | `POST /api/library/servers/{kind}` `{"url":"","user":"","password":""}` | 连接并设为曲库；Jellyfin、Emby 可以给 `key`（API 密钥）代替 `password`，此时 `user` 可空。回 `report` 逐步说明 |
 | `DELETE /api/library/servers/{kind}` | 断开，删除保存的令牌，这家的歌从曲库清掉 |
-| `GET /api/here` · `GET /api/here/audio?track=\|online=` | 在浏览器里放：要放的列表（`source=random` 是随机的 30 首）；音频，`index=1` 时 FLAC 装进带索引的 MP4，不重新编码，给跳不准 FLAC 的浏览器；`kbps=320\|192\|128` 时转小再放，加 `codec=aac` 转成 AAC（.m4a，要 ffmpeg，没有时仍是 MP3） |
+| `GET /api/library/shelf?seed=&from=` | 曲库页的新专辑、歌手和随手翻到的歌。带 `seed` 时 `picks` 是这一轮从第 `from` 首起的 12 首，`round` 是这一轮的总数，和播放会话的 `shelf` 来源同一个顺序；不带时每次随机抽 |
+| `GET /api/here` · `GET /api/here/audio?track=\|online=` | 在浏览器里放：要放的列表（`source=random` 是随机的 30 首），超过 20,000 首返回 400 `large_queue`；音频，`index=1` 时 FLAC 装进带索引的 MP4，不重新编码，给跳不准 FLAC 的浏览器；`kbps=320\|192\|128` 时转小再放，加 `codec=aac` 转成 AAC（.m4a，要 ffmpeg，没有时仍是 MP3）。在线音源超时或连不上时返回 503 `source_unavailable`，网页停在当前歌曲并提示原因 |
 | `GET /api/library/search?q=` · `/shelf` · `/albums/{id}` · `/artist` | 搜索与浏览 |
 | `GET /api/library/artists` · `/api/library/albums` | 完整目录，每页 24 项。`page` 从 1 开始，超出范围时返回末页。`sort=name` 按名称，`tracks` 按歌曲数（歌手默认），`added` 按收录时间（专辑默认）。返回 `items`、`page`、`pages`、`total`。`GET /api/library/albums/{id}` 是一张专辑和它的歌：曲库服务器给了曲目号时按碟号、曲目号排，否则按文件名；`order=title` 按歌名排 |
 | `GET /api/library/favorites` · `/playlists` · `/playlists/{guid}` | 收藏、歌单、歌单详情。列表查询 `source` 可选 `local` 或具体曲库，`playlists?source=all` 读取全部。收藏条目的 `locations` 列出收藏位置，`unavailable` 列出未能读取的曲库 |
@@ -174,6 +176,118 @@
 | `PUT /api/sources/netease/prefer` `{"prefer_vip":true}` | 会员优先，默认开启：网易云搜到可播版本时，最多多等 1 秒再用其他免费音源。返回同上 |
 | `POST / GET / DELETE /api/sources/netease/qr` | 取二维码内容 / 查扫码进度（waiting、scanned、expired、done）/ 取消 |
 | `GET·POST·DELETE /api/feiniu` · `GET /api/feiniu/discover` | 飞牛音乐登录与查找 |
+
+## MV
+
+音乐文件夹（用音乐服务器当曲库时也算）和「MV 文件夹」里的视频，按文件名配到歌上。歌曲数据里没有「有没有 MV」的字段：先取一次编号清单，界面只查编号在不在里面。清单带 ETag，没变时返回 304。
+
+| 接口 | 说明 |
+| --- | --- |
+| `GET /api/mv` | 有 MV 的歌 `{"rev":"…","tracks":[12,98]}`，没有就是空数组 |
+| `GET /api/mv/{track}` | 这首歌的视频 `{"items":[…]}`，第一个是默认的。字段见[契约](openapi-client-v1.yaml)里的 `MV`，不含目录 |
+| `GET /api/mv/{track}/stream?v=视频编号` | 原文件，不转码，支持 Range、If-Range、HEAD 和 ETag；省略 `v` 给默认那个。没配给这首歌的返回 404 `no_mv` |
+| `PUT /api/mv/{track}` `{"video":7}` | 指定这首歌的 MV，只剩这一个；`0` 是不要，`null` 恢复自动。指定的文件不在了先用自动配的，回来后照旧。返回同 `GET`（管理员） |
+| `GET /api/mv/pool?q=` | 按文件名找扫到的视频，最多 50 个，`total` 是一共扫到多少（管理员） |
+| `GET·PUT /api/mv/folders` `{"folders":["/vol1/MV"]}` | 「MV 文件夹」，只找视频不收歌。`PUT` 要写整份名单，保存后自动扫描。返回 `folders` 和 `auto`，每项是 `dir`、`videos` 和 `error`（`missing`、`denied`、`empty`，`covered` 是音乐文件夹本身或其子目录）；后台正在扫描文件夹或读取视频信息时另带 `scanning: true`。`auto` 是不用添加、自动会找的音乐文件夹，没配置过时是空数组；Docker 没挂载时写 `missing`。`PUT` 的 `covered` 列出不单独保存的目录，包括音乐文件夹本身、其子目录和其他 MV 文件夹已包含的目录。音乐文件夹的上级目录可以保存，扫描时跳过其中的音乐文件夹（管理员） |
+
+- 三个读取接口在原生端是 `/api/client/v1/mv…`，在电视是 `/api/tv/v1/mv…`。纯听模式也能看。`GET /api/client/v1/ping` 的 `capabilities` 里有 `mv` 才有。
+- 每个分段请求都核对登录，传到一半退出或被踢下线，十几秒内断开。地址里不带令牌，不能直接交给投屏设备。
+- `video`、`audio` 为空或 `duration_ms` 为 0 表示不知道：网盘上的文件不去读，AVI、TS 这类封装读不懂。
+- 新扫到的视频要先在后台读过文件头才出现在清单里，第一次扫描后视频多时会分批出现。
+
+## 播放会话
+
+每台设备自己的播放列表，存在服务端，设备只取眼前一段。网页会话和原生端设备令牌都能用，纯听模式也能用；固定令牌不是一台设备，不能用。`GET /api/client/v1/ping` 的 `capabilities` 里有 `play_sessions` 才能用。字段见[契约](openapi-client-v1.yaml)。
+
+| 接口（前缀 `/api/client/v1/play-sessions`） | 说明 |
+| --- | --- |
+| `POST` `{"key":"","source":{"type":"library"},"track_id":1,"mode":"loop","position_ms":0}` | 建一份，成为当前列表，原来的留作「上一张」。同一个 `key` 重发返回同一份，来源这时读不到也行；那份已经被挤掉或删掉了，返回 `410 stale_create`，不再新建。来源和其他字段见下 |
+| `GET` | 这台设备留着的几张，最近用的在前，每张带当前这首 `current` |
+| `DELETE` · `DELETE /{id}` | 清掉这台设备的全部；删一张。不存在也返回 204 |
+| `POST /{id}/restore` | 放回一张，成为当前列表，停在原来的歌和进度。不会自动出声。另带 `source`、`follow`，会话以后没了时照它们能重建整份：没改过的是原来的来源；手选的和改过的是 `songs`，按现在的顺序给出全部歌，移出过的不在里面 |
+| `GET /{id}/window?around=条目号&before=50&after=200` | 某一条前后的一段，省略 `around` 时以当前这首为准，一次最多 500 首 |
+| `GET /{id}/window?from=第几首&limit=100` | 按位置取，从 0 数。会循环时超过总数的部分是下一轮 |
+| `GET /{id}/find?q=` | 在整份里按歌名、歌手和专辑找，返回前 100 个和总数 |
+| `GET /{id}/order` | 整份顺序，二进制，供设备断网后接着放 |
+| `POST /{id}/ops` `{"rev":0,"check":"","ops":[…]}` | 按顺序做一批操作，最多 200 个。`rev`、`check` 是手里那份列表和窗口的，都是上次返回里的 |
+
+来源 `source`，创建和插入都能用。展开的歌和顺序与 `/api/here`、音箱放同一来源时一样，不限首数；不认识的字段返回 400：
+
+| `type` | 参数 |
+| --- | --- |
+| `songs` | `songs`：手选的歌，每首给 `id` 或 `online`。`dealt`：已经是打乱好的顺序，随机模式下这一轮照着放 |
+| `library` | 全部歌曲。`sort`：省略、`added`、`name` |
+| `album` · `artist` | `id`：专辑编号或歌手名。专辑可加 `sort=title` |
+| `folder` | `id`；`recursive`：是否含子文件夹，省略时本层没有歌才含；`sort`：`source`、`title`、`added`，省略时看文件夹的设置 |
+| `favorites` | 新收藏的在前。`source`：只看一处；`only=library`：只要曲库有的 |
+| `playlist` · `chart` | `id`：本地或曲库的歌单、榜单 `chart:…`、在线歌手 `artist:…`、在线专辑 `album:…`；`only=library` |
+| `search` | `q`：搜到的全部，不只是显示的 50 首。同名的只留第一首，点了哪首就留哪首 |
+| `shelf` | `seed`：随手翻到的一整轮，同一个数是同一轮。不放设为不参与随机的 |
+| `random` | 随机的一整轮，总是随机模式。`pool=favorites` 从收藏里挑，没有收藏就从曲库挑 |
+| `output` | 接过另一台输出正在放的整份，从它放到的那首开始，字段同接力的 `from`（`output`、`run_id`、`revision`、`entry`、`swap`）。要有控制家庭设备的权限；来源已经换歌返回 `409 moved` |
+
+创建时的其他字段：
+
+- **从哪首开始**：`start`（来源里的第几首，从 0 数）、`track_id`、`ref`（歌单和文件夹里每首的 `ref`，和 `/api/here` 给的一样）、`online` 给一种就行。都不给、也没给 `position_ms` 时（给 0 也算给了），设了「接着上次放」的列表接上次，返回 `resumed`；其他列表由模式决定。文件夹带 `from_start` 就不接上次，按顺序从头放。
+- **`mode`**：列表设了按顺序放的，以列表的为准。`shelf` 用随机模式时，这一轮仍沿着翻到的顺序往下，下一轮才打乱。
+- **`follow`**：放完接一整轮随机的，接不接、从曲库还是收藏挑看设置。单点一首时用。这些歌的 `kind` 是 `auto`；中途设为不参与随机的，`playable` 变成 `false`。
+- **`list`**：给手选的歌起的名字，不填就用来源的名字。返回里的 `list` 是列表名；有 `playlist_id` 就按它上报歌单进度。
+
+操作：
+
+| `op` | 参数 |
+| --- | --- |
+| `at` | `slot`、`round`、`position_ms`、`seq`、`paused`：设备放到了哪。`seq` 从 1 递增，不大于已收到的就丢掉；重开后从返回的 `seq` 接着数 |
+| `insert` | `key`、`where`（`next` 下一首，`end` 队尾）、`source`（和创建时一样）。已在列表里的挪过来 |
+| `remove` | `key`、`slot`。删正在放的那首时换到下一首，从头放；后面没有了就停。看返回的 `step` |
+| `move` | `key`、`slot`、`after`（挪到哪条后面，-1 是最前） |
+| `swap` | `key`、`slot`、`song`：换成同一首歌的另一个版本，位置和进度不变 |
+| `mode` | `key`、`mode`：`order`、`loop`、`shuffle`、`one` |
+| `clear_upcoming` | `key`：只留正在放的这首 |
+
+- **窗口里的歌**：除来源给的资料外，专辑编号在 `album_id`，没有就省略。
+- **条目号** `slot` 在一份会话里不变也不重用，操作都按它指认。不知道条目号时（刚插入的，或重建后不在窗口里的），用 `entry` 代替 `slot`、`after_entry` 代替 `after`，写 `{"id":1}` 或 `{"online":""}`，做到这一步时再找；找不到就在 `gone` 里记 -2，不做。`round` 是第几轮，窗口里比当前大 1 的是下一轮的歌。
+- **重发**：除 `at` 外每个操作都要带 `key`（最长 64 字节），同一个 `key` 只做一次，服务重启后也认得，每份会话记最近 20,000 个。插入的歌、清空的列表都不会因为晚到的重发再来一次；重发插入时不再去读来源。创建用的 `key` 至少记 30 天。
+- **`step`**：每次操作都返回，只说这一次请求该怎么出声。客户端收到后当场照做，不用存：
+  - `keep`：不用动。除了删掉正在放的那首，其他请求一律是它，放回和重启之后也是。
+  - `play`：正在放的那首被删了，换到 `at` 这首从头放；原来暂停着就仍然暂停。已经在放 `at` 这首时不用重来。
+  - `stop`：后面没有了，停下，`at` 只是停在哪，列表空了是 -1。
+  - 没收到答复就用原来的 `key` 重发，得到的 `step` 和第一次一样，服务重启后也是。一批里有几个操作时给的是合起来的结果。
+- **`rev`**：歌或顺序每改一次就变大。对不上不拒绝：操作都指向固定条目，按收到的先后执行，后到的生效。手里的列表旧了、列表被改了或有条目不在了，返回里就带新的 `window`；没带就表示手里的还能用。
+- **`check`**：返回里有 `window` 就有它，是「哪些歌能放」的版本号，全部会话共用，和取的是哪一段无关。客户端只存、只比较是否相同，不解析：
+  - 每次操作（包括定时报位置）原样带上。对不上时，返回里就带当前这首前后的新 `window` 和新 `check`，换掉手里的。没带 `window` 就是没变，继续用原来的 `check`。
+  - 手里拼了几段时，新来的 `check` 和原来的不同，别的段就可能旧了，丢掉，用到时再取。
+  - 曲库内容或收藏、不参与随机的范围、线上放不了的歌变了，或者服务重启过，它才变，所以偶尔会多给一次窗口，歌却没有变化。不带就只按 `rev` 判断。
+- **条目不在了**：返回 200，`gone` 列出条目号，同时带新窗口。`at` 报的不是这一轮或下一轮时也这样处理。只含正在放的那首的插入不会动，它的 `key` 在 `playing` 里。同一次登录开了两个标签页时，正在放的那首可能被另一页删掉：这边报位置得到 `gone`，`step` 是 `keep`，把这首放完，再从 `at` 接着放。
+- **整批核对**：有一个操作写错就返回 400，一个都不做。
+- **放不了的歌**：`playable` 为 `false`，`why` 是原因。建会话和插入时曲库里已经没有的会跳过，数量在 `skipped`。
+- **曲库变过以后**：换了编号的歌都按原来的路径找回（同一路径、同一歌名，从曲库消失不超过 30 天），条目号、顺序和删除都不变；找不回的留在原位，`playable` 为 `false`。没手动改过的列表仍有一半以上不在时，按来源重新展开，正在放的接着放；来源读不到时先不动，等下次曲库再变。删过、挪过、插过、换过版本或清空过的列表不重新展开，手选的歌也不。换播放模式不算改过。列表变了 `rev` 就变大。
+- **大小**：请求体最多 16 MB，不限歌曲数。一批操作里要插入几份整份来源时，合计最多 100 万首，接别的输出的（`output`）也算，同一份来源插几次就算几次，超出返回 `400 too_many_songs`，一个都不做；只插一份不受限。歌一次传完，不分批：要么整份建好，要么什么都没有。只传编号时 17 万首约 2.3 MB。
+- **`saved`** 为 `false` 表示最近一次没写进数据库，会自动再试，不影响播放。
+- **会话没了和请求过期**：`404 no_session` 是这份会话没有了，或不是这台设备的：丢掉手里的编号，要接着放就用**新的** `key` 重建。只认 `error` 里的 `no_session`，不要只看状态码：`POST /{id}/ops` 插入的来源找不到时也是 404（`no_list`、`no_folder`、`no_charts`、`empty`），会话还好好的，只是这一批没做，告诉用户就行。`410 stale_create` 只在创建时出现：这个 `key` 早就建过，那份后来被挤掉或删掉了，这是一次晚到的重发。把这个请求丢掉就好，不重试，不换 `key` 再建，也不动正在放的列表。
+- **放完和切歌由设备自己决定**，再用 `at` 报上来，不等服务端：
+  - 自己放完：`order` 到最后一首就停；`loop`、`shuffle` 接着放窗口里下一轮的歌，只有一首时停；`one` 重放这首。
+  - 用户按下一首：`one` 也去下一首；`order` 在最后一首停下；只有一首时回到开头。
+  - 用户按上一首：放过 4 秒先回到开头。`order` 在第一首时回到开头；其他模式去**这一轮**的最后一首，它常常不在手里的窗口里，用 `GET /{id}/window?from=<total-1>&limit=1` 取，报 `at` 时带当前的 `round`，不是 `round-1`。
+  - `playable` 为 `false` 的跳过，整段都放不了时要停下，不要一直找。
+- **接着取窗口**：切歌、进入下一轮时 `rev` 不变，答复里也不带窗口。手里后面剩得不多时，自己取 `GET /{id}/window?around=条目号`。进了下一轮要先报 `at`，再取那一轮的窗口。
+- **刷新或重开后**：`GET` 列出留着的几张，或直接用记下的编号取 `GET /{id}/window`，按 `at`、`position_ms` 停在原处，不自动出声；`at` 的 `seq` 从返回的接着数。
+- **错误**（`error` 字段）：
+
+  | 接口 | 错误 |
+  | --- | --- |
+  | 全部 | `401 unauthorized`、`403 forbidden`（固定令牌没有自己的列表）、`503 no_sessions` |
+  | 创建 | `400 bad_request`（少了 `key`，或进度无效）、`400 bad_mode`、`409 track_moved`（要开始的那首不在曲库或列表里了）、`410 stale_create`，以及来源的错误 |
+  | 操作 | `400 bad_ops`、`400 bad_mode`、`400 too_many_songs`、`404 no_session`；插入时还有来源的错误 |
+  | 来源 | `400 bad_list`、`400 unsupported_source`（不认识的来源）、`400 bad_order`、`400 bad_scope`、`400 bad_query`、`400 bad_seed`、`400 bad_pool`、`404 empty`（没有能放的歌）、`404 no_list`、`404 no_folder`、`404 no_charts`、`409 ambiguous_list`（几处有同一个编号的歌单）、`502 lists`（歌单、收藏或榜单没读到） |
+  | 取窗口 | `400 bad_window`（参数不是数字，或 `from` 和 `around` 一起给）、`404 no_session` |
+  | 查找 | `400 bad_query`、`404 no_session` |
+  | 放回、整份顺序 | `404 no_session` |
+  | 带请求体的 | `400 bad_json`、`413 too_large` |
+
+`order` 是 `internal/playlist` 的存取格式，小端：`TFPL`、版本字节 `1`、内容、CRC32。内容依次为模式（0 顺序、1 列表循环、2 随机、3 单曲循环）、当前条目号加 1、轮次、下一轮的种子、`rev`、在线歌、条目表、来历、原顺序、打乱过没有（0 没有，后面就不带播放顺序；1 打乱过；2 照来源给的顺序放的这一轮）、播放顺序。数字是 uvarint；条目表和顺序是个数加 int32 数组，条目表里正数是曲库编号，负数 -n 是第 n 首在线歌，0 是已删除。在线歌依次是来源、来源分类、标识、歌名、歌手、专辑、封面（长度加 UTF-8）和时长。来历是「种类、个数」成对，直到条目表用完。
+
+列表只有创建它的那次登录能看到，不出现在其他设备、其他成员和管理员页面，也不写进日志。能直接打开数据库文件或备份的人仍然看得到。
 
 ## 列表与榜单
 
@@ -284,8 +398,8 @@
 | 接口 | 说明 |
 | --- | --- |
 | `GET /api/tv/devices` · `POST` · `PUT·DELETE /api/tv/devices/{id}` | 已配对和等待配对的电视；确认配对 `{"code":"电视上的六位码"}`；改名、撤销 |
-| `GET /api/tv/outputs` · `/api/tv/outputs/{id}/snapshot` | 在线的电视和它们在放什么；一台电视现在的列表和进度 |
-| `POST /api/tv/outputs/{id}/commands` · `GET·DELETE /api/tv/outputs/{id}/commands/{command}` | 给电视发一条播放或控制指令，返回 202 和指令编号；查它的结果、取消 |
+| `GET /api/tv/outputs` · `/api/tv/outputs/{id}/snapshot` | 在线的电视和它们在放什么；一台电视现在的列表和进度。投屏的列表超过 20,000 首时返回 400 `large_queue`；加 `from=N` 取从第 N 首（0 起，按列表原位置）开始的 60 首，加 `relay=1` 只返回正在放的那首和 `whole: false` |
+| `POST /api/tv/outputs/{id}/commands` · `GET·DELETE /api/tv/outputs/{id}/commands/{command}` | 给电视发一条播放或控制指令，返回 202 和指令编号；`load` 可带 `source`（同音箱的 `play`，含 `library`）或 `from`（同音箱接力）。投屏设备不限首数，配对的电视最多 20,000 首，从播放会话接过来的超长列表从当前这首起带这么多；查它的结果、取消 |
 | `GET /api/cast` · `POST /api/cast/scan` · `PUT /api/cast/{id}` `{"on":true}` | 局域网里找到的 DLNA、Chromecast 设备；重新搜索；打开或关掉一台 |
 
 ## Android TV

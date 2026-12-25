@@ -81,6 +81,9 @@ class PlaybackController(
     private var clockJob: Job? = null
     private var remoteSyncJob: Job? = null
     private var tvSnapshot: NetworkRepository.TvSnapshot? = null
+
+    /** 选中的电视或投屏最近一次报来的状态。 */
+    internal val tvNow: NetworkRepository.TvSnapshot? get() = tvSnapshot
     private var activeTrackId: String? = null
     private var activeQualityKey: String = QualityTier.Original.key
     /** 放到一半线路断了：记下请求序号、位置和音质，选好新线路后从这里接着放。 */
@@ -1092,7 +1095,7 @@ class PlaybackController(
             netRepo.takeSpeakerSnapshot(prevTargetId, s.qualityTier.key).getOrElse { return Result.failure(it) }
             else null
         val sourceTv = if (moving && sourceSnap == null)
-            netRepo.tvSnapshot(prevTargetId).getOrElse { return Result.failure(it) }
+            netRepo.takeTvSnapshot(prevTargetId).getOrElse { return Result.failure(it) }
             else null
         if (stale()) return expired()
         val sourceTracks = sourceSnap?.tracks ?: sourceTv?.tracks ?: s.queue

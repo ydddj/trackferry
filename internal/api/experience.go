@@ -137,15 +137,21 @@ func localRoute(pattern string) bool {
 		"GET /api/comments", "GET /api/online/lyrics",
 		"GET /api/online/lyrics/candidates", "PUT /api/online/lyrics/choice",
 		"POST /api/online/prepared", "GET /api/cover/find",
+		"GET /api/mv", "GET /api/mv/{track}", "GET /api/mv/{track}/stream",
 		"GET /api/cover/{id}", "GET /api/tech", "GET /api/versions", "GET /api/network":
 		return true
-	case "GET " + clientAPI + "/me", "PUT " + clientAPI + "/me/experience", "POST " + clientAPI + "/network/ack", "POST " + clientAPI + "/logout",
+	case "POST " + clientAPI + "/play-sessions", "GET " + clientAPI + "/play-sessions", "DELETE " + clientAPI + "/play-sessions",
+		"DELETE " + clientAPI + "/play-sessions/{id}", "POST " + clientAPI + "/play-sessions/{id}/restore",
+		"GET " + clientAPI + "/play-sessions/{id}/window", "GET " + clientAPI + "/play-sessions/{id}/find",
+		"GET " + clientAPI + "/play-sessions/{id}/order", "POST " + clientAPI + "/play-sessions/{id}/ops",
+		"GET " + clientAPI + "/me", "PUT " + clientAPI + "/me/experience", "POST " + clientAPI + "/network/ack", "POST " + clientAPI + "/logout",
 		"GET " + clientAPI + "/devices", "PATCH " + clientAPI + "/devices/{id}", "DELETE " + clientAPI + "/devices/{id}",
 		"POST " + clientAPI + "/pair/approve", "POST " + clientAPI + "/pair/{id}/approve", "POST " + clientAPI + "/pair/qr/create",
 		"GET " + clientAPI + "/update", "POST " + clientAPI + "/update/app", "GET " + clientAPI + "/update/app/file",
 		"GET " + clientAPI + "/folders/tree", "GET " + clientAPI + "/folders/{id}",
 		"PUT " + clientAPI + "/lists/{id}/listening", "PUT " + clientAPI + "/lists/{id}/random-exclusion",
 		"GET " + clientAPI + "/library/sync", "GET " + clientAPI + "/stream/{ref}", "GET " + clientAPI + "/download/{ref}",
+		"GET " + clientAPI + "/mv", "GET " + clientAPI + "/mv/{track}", "GET " + clientAPI + "/mv/{track}/stream",
 		"GET " + clientAPI + "/cover/{id...}", "GET " + clientAPI + "/search", "GET " + clientAPI + "/lyrics",
 		"GET " + clientAPI + "/tracks/{id}/lyrics", "PUT " + clientAPI + "/lyrics/offset", "PUT " + clientAPI + "/tracks/{id}/lyrics/offset",
 		"GET " + clientAPI + "/tracks/{id}/lyrics/candidates", "PUT " + clientAPI + "/tracks/{id}/lyrics/choice",
@@ -163,7 +169,7 @@ func localRoute(pattern string) bool {
 func remoteRoute(pattern string) bool {
 	switch pattern {
 	case "GET /api/live", "GET /api/logs/stream", "POST /api/devices/{id}/play", "GET /api/devices/{id}/queue",
-		"POST /api/devices/sync", "PATCH /api/devices/{id}", "POST /api/devices/{id}/takeover-test",
+		"POST /api/devices/sync", "PATCH /api/devices/{id}", "DELETE /api/devices/{id}", "POST /api/devices/{id}/takeover-test",
 		"GET /api/stereo", "POST /api/stereo", "DELETE /api/stereo/{id}", "POST /api/stereo/test",
 		"PUT /api/cast/{id}", "POST /api/alarms/calendar/refresh",
 		"POST /api/devices/{id}/queue", "GET /api/devices/{id}/handoff", "POST /api/devices/{id}/handoff",

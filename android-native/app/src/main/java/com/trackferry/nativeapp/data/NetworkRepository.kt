@@ -967,7 +967,10 @@ class NetworkRepository(
                 .callTimeout(timeout + 5, java.util.concurrent.TimeUnit.SECONDS).build() else client
             transport.newCall(builder.build()).execute().use { resp ->
                 val text = resp.body?.string().orEmpty().trim()
-                if (!resp.isSuccessful) error(ClientApiService.extractErrorMessage(text, "HTTP ${resp.code}"))
+                if (!resp.isSuccessful) throw com.trackferry.nativeapp.network.AdminApiException(
+                    resp.code, com.trackferry.nativeapp.network.parseAdminApiException(resp.code, text).errorCode,
+                    ClientApiService.extractErrorMessage(text, "HTTP ${resp.code}"),
+                )
                 if (text.isBlank()) JSONObject() else JSONObject(text)
             }
         }
@@ -1594,12 +1597,7 @@ class NetworkRepository(
         return apiService.pauseSpeakerHandoff(baseUrl, token, deviceId, runId)
     }
 
-    private fun isLibraryTrack(track: Track): Boolean {
-        if (track.id.contains(':')) return false
-        val sk = track.sourceKey.trim().lowercase()
-        return sk.isBlank() || sk == "library" || sk == "feiniu" || sk == "folder" ||
-            sk == "navidrome" || sk == "jellyfin" || sk == "emby"
-    }
+    private fun isLibraryTrack(track: Track): Boolean = track.inLibrary()
 
     private fun resolveOnlineKeyForTrack(track: Track): String {
         val raw = track.id.removePrefix("online:").trim()
@@ -1663,7 +1661,15 @@ class NetworkRepository(
         val device: String, val revision: String, val entry: String, val tracks: List<Track>,
         val index: Int, val position: Long, val phase: String, val mode: String, val volume: Int?,
         val list: String, val playlistId: String?, val drift: Boolean,
+        /** false：列表太长，[tracks] 只是正在放的那首附近的一段 */
+        val whole: Boolean = true,
     )
+
+    /** 接力前取整份；给不了整份就说清楚，不能只接过来一段。 */
+    suspend fun takeTvSnapshot(id: String): Result<TvSnapshot> = tvSnapshot(id).mapCatching {
+        check(it.whole) { "列表超过 20,000 首，不能从这里接力，原设备继续播放" }
+        it
+    }
 
     suspend fun tvSnapshot(id: String): Result<TvSnapshot> = withContext(Dispatchers.IO) {
         if (!homeAllowed) return@withContext Result.failure(IllegalStateException("当前使用纯听模式"))
@@ -1680,7 +1686,8 @@ class NetworkRepository(
             TvSnapshot(id, state.optString("revision"), state.optString("entry"), tracks, state.optInt("index"),
                 state.optLong("position_ms"), state.optString("phase"), state.optString("mode"),
                 state.optInt("volume", -1).takeIf { it in 0..100 }, state.optString("list"),
-                state.optString("playlist_id").ifBlank { null }, state.optBoolean("drift"))
+                state.optString("playlist_id").ifBlank { null }, state.optBoolean("drift"),
+                response.optBoolean("whole", true))
         }
     }
 
@@ -2222,3 +2229,14 @@ internal fun rustTrackArray(res: org.json.JSONObject?): org.json.JSONArray? {
     }
     return res.optJSONArray("data")
 }
+
+/** 是曲库里的歌，不是在线搜来的。 */
+internal fun Track.inLibrary(): Boolean {
+    if (id.contains(':')) return false
+    val sk = sourceKey.trim().lowercase()
+    return sk.isBlank() || sk == "library" || sk == "feiniu" || sk == "folder" ||
+        sk == "navidrome" || sk == "jellyfin" || sk == "emby"
+}
+
+/** 曲库里的编号；在线的歌没有。 */
+internal fun Track.libraryNumber(): Long? = if (inLibrary()) id.toLongOrNull()?.takeIf { it > 0 } else null

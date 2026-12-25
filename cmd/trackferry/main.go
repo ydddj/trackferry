@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 	_ "time/tzdata" // the runtime image has no zoneinfo
@@ -48,6 +49,7 @@ import (
 	"trackferry/internal/privs"
 	"trackferry/internal/relay"
 	"trackferry/internal/routing"
+	"trackferry/internal/sessions"
 	"trackferry/internal/space"
 	"trackferry/internal/store"
 	"trackferry/internal/stream"
@@ -351,15 +353,19 @@ func serve() error {
 	} else if err != nil {
 		return err
 	}
+	var rejoined atomic.Pointer[func(context.Context, map[string]string)] // set once what follows is there
 	sink := func(ctx context.Context, found []xiaomi.Device) error {
 		devs := make([]store.DiscoveredDevice, 0, len(found))
 		for _, d := range found {
 			devs = append(devs, store.DiscoveredDevice{DeviceID: d.DeviceID, Name: d.Name, Alias: d.Alias,
-				Model: d.Model, Hardware: d.Hardware, MiotDID: d.MiotDID, Presence: d.Presence})
+				Model: d.Model, Hardware: d.Hardware, MiotDID: d.MiotDID, Presence: d.Presence, Account: d.Account})
 		}
 		res, err := st.SyncDevices(ctx, devs, time.Now())
 		if err == nil {
-			log.Info("音箱　列表已保存", "新增", res.Added, "更新", res.Updated, "不见了", res.Missing)
+			log.Info("音箱　列表已保存", "新增", res.Added, "更新", res.Updated, "不见了", res.Missing, "重新绑定", len(res.Rejoined))
+			if f := rejoined.Load(); f != nil {
+				(*f)(ctx, res.Rejoined)
+			}
 		}
 		return err
 	}
@@ -875,12 +881,47 @@ func serve() error {
 			}
 		}
 	}
+	// What runs under the id a speaker had before it was linked again ends. Not while the sync that
+	// found out waits: stopping a speaker may renew the login, which the sync holds.
+	leave := func(ctx context.Context, moved map[string]string) {
+		for old, id := range moved {
+			go func() {
+				defer logx.Recover(log, "音箱")
+				c, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+				defer cancel()
+				alarmSvc.Forget(c, old, id)
+				dispatcher.Halt(old)
+				dispatcher.Forget(old)
+				engine.Yield(c, old)
+				hub.Forget(old)
+			}()
+		}
+	}
+	rejoined.Store(&leave)
 	voiceAI, err := aimode.New(filepath.Join(private, "ai-mode.json"), xm, streams, st.Device)
 	if err != nil {
 		log.Warn("AI 问答　私有配置无法读取")
 	} else {
 		voiceAI.Store = st
 		voiceAI.Log = log
+		follow := func(ctx context.Context) {
+			moved, err := st.MovedDevices(ctx)
+			if err == nil {
+				err = voiceAI.Follow(moved)
+			}
+			if err != nil {
+				log.Warn("AI 问答　重新绑定的音箱没能换过来", "原因", err)
+			}
+		}
+		both := func(ctx context.Context, moved map[string]string) {
+			follow(ctx)
+			for old := range moved {
+				voiceAI.Stop(old)
+			}
+			leave(ctx, moved)
+		}
+		rejoined.Store(&both)
+		follow(ctx) // a sync may have come first
 		voiceAI.Idle = engine.WhileIdle
 		voiceAI.InterruptVoice = engine.InterruptVoice
 		voiceAI.Yield = func(ctx context.Context, id string) (bool, error) {
@@ -1014,6 +1055,13 @@ func serve() error {
 		})
 	}
 	go obs.Run(ctx)
+	options.Sessions = sessions.New(st, lib, log)
+	defer func() { // 接口都停了、数据库还开着的时候写完
+		if err := options.Sessions.Close(); err != nil {
+			log.Error("停止　播放列表没存好", "原因", err)
+		}
+	}()
+	go options.Sessions.Run(ctx)
 	srv := api.New(options)
 	srv.SyncStreamBases(ctx)
 	httpSrv := &http.Server{

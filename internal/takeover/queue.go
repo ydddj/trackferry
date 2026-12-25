@@ -1,7 +1,6 @@
 package takeover
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -56,6 +55,19 @@ type queue struct {
 	aside     bool           // what plays is one of these; pos is where the list stands
 	keepOrder bool           // a removed first song wraps to the next one without a shuffle
 	outside   map[int64]Item // online songs handed over, under negative ids
+	inserted  map[int64]bool // put in by hand to come next, until they play
+}
+
+// byHand says whether somebody asked for the song that is about to play. A song put into the list
+// counts once: when the list comes round again it is there by itself. d.mu is held.
+func (q *queue) byHand() bool {
+	if q.aside {
+		return true
+	}
+	id := q.ids[q.pos]
+	is := q.inserted[id]
+	delete(q.inserted, id)
+	return is
 }
 
 // Wish is a song to play after the one that is on.
@@ -110,6 +122,10 @@ func (d *Dispatcher) QueueTrack(dev string, id int64, next bool) bool {
 		at := slices.Index(q.order, q.ids[q.pos])
 		q.ids = slices.Insert(q.ids, q.pos+1, id)
 		q.order = slices.Insert(q.order, at+1, id)
+		if q.inserted == nil {
+			q.inserted = map[int64]bool{}
+		}
+		q.inserted[id] = true
 	} else {
 		q.ids = append(q.ids, id)
 		q.order = append(q.order, id)
@@ -170,7 +186,7 @@ const (
 	ModeOrder   = "order"   // the selected order once, then stop
 )
 
-const settingMode = "play.mode."
+const settingMode = store.SettingPlayMode
 
 // PlayMode is how a speaker goes through a list.
 func (d *Dispatcher) PlayMode(ctx context.Context, dev string) string {
@@ -181,6 +197,11 @@ func (d *Dispatcher) PlayMode(ctx context.Context, dev string) string {
 		return mode
 	}
 	d.mu.Unlock()
+	return d.savedMode(ctx, dev)
+}
+
+// 建新列表时旧队列可能还在放，只读音箱保存的模式。
+func (d *Dispatcher) savedMode(ctx context.Context, dev string) string {
 	if m, _ := d.Store.Setting(ctx, settingMode+dev); m == ModeShuffle || m == ModeOne || m == ModeOrder {
 		return m
 	}
@@ -299,13 +320,14 @@ type ListedSlot struct {
 	Online Item
 }
 
-// Listing is all that comes after the song on a speaker, in order.
+// Listing is a stretch of what comes after the song on a speaker, in order.
 type Listing struct {
 	List   string
 	Total  int
 	Aside  bool // what plays was asked for by hand
 	Wishes []Wish
 	Songs  []ListedSlot
+	Left   int // songs after these
 
 	// Where the list came from, for people.
 	Web        bool   // put on from a page or an app, not by voice
@@ -318,8 +340,9 @@ type Listing struct {
 	Online     int    // songs of it the library does not have
 }
 
-// Listing tells what comes; false when no song of ours is on.
-func (d *Dispatcher) Listing(ctx context.Context, dev string) (Listing, bool) {
+// Listing tells what comes, limit songs of it after the first from; false when no song of ours
+// is on. Only those are copied: a list may be the whole library.
+func (d *Dispatcher) Listing(ctx context.Context, dev string, from, limit int) (Listing, bool) {
 	mode := d.PlayMode(ctx, dev)
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -338,13 +361,12 @@ func (d *Dispatcher) Listing(ctx context.Context, dev string) (Listing, bool) {
 		out.List, out.Total = "", 1
 		return out, true
 	}
-	appendSlot := func(at int) {
+	page, total := listrules.UpcomingPage(len(q.ids), q.pos, mode, from, limit)
+	for _, at := range page {
 		id := q.ids[at]
 		out.Songs = append(out.Songs, ListedSlot{Slot: Slot{At: at, ID: id}, Online: q.outside[id]})
 	}
-	for _, i := range listrules.Upcoming(len(q.ids), q.pos, mode) {
-		appendSlot(i)
-	}
+	out.Left = total - min(max(from, 0), total) - len(page)
 	return out, true
 }
 
@@ -448,6 +470,7 @@ func (d *Dispatcher) Remove(dev string, p Pick) error {
 func (q *queue) removeSlot(at int) {
 	id := q.ids[at]
 	q.ids = slices.Delete(slices.Clone(q.ids), at, at+1)
+	delete(q.inserted, id)
 	if at < q.pos {
 		q.pos--
 	} else if at == q.pos && q.aside {
@@ -728,7 +751,7 @@ func (d *Dispatcher) PlayList(ctx context.Context, dev store.Device, list string
 			return store.TakeoverRun{}, ErrMoved
 		}
 	}
-	if d.PlayMode(ctx, dev.DeviceID) == ModeShuffle {
+	if d.savedMode(ctx, dev.DeviceID) == ModeShuffle {
 		if start != 0 {
 			ids[0], ids[at] = ids[at], ids[0]
 			rest := ids[1:]
@@ -982,9 +1005,10 @@ func (d *Dispatcher) finished(q *queue, n int) {
 // play starts a song of a queue. over: the one before it has ended, so nothing needs silencing.
 func (d *Dispatcher) play(ctx context.Context, q *queue, rt *routing.Route, over bool) error {
 	d.mu.Lock()
-	by := q.by
+	by, asked := q.by, q.byHand()
 	d.mu.Unlock()
-	tr := d.Live.Begin(live.Flow{Kind: "push", DeviceID: q.dev, Device: d.name(q.dev), Said: rt.Label(), By: by})
+	auto := over && !asked
+	tr := d.Live.Begin(live.Flow{Kind: "push", DeviceID: q.dev, Device: d.name(q.dev), Said: rt.Label(), By: by, Auto: auto})
 	t, _, err := d.TrackOf(q.dev, rt, tr)
 	if err != nil {
 		tr.Done("准备音频失败")
@@ -1004,7 +1028,7 @@ func (d *Dispatcher) play(ctx context.Context, q *queue, rt *routing.Route, over
 	}
 	d.mu.Unlock()
 	d.Remember(q.dev, rt.Title, rt.Artist, rt.TrackID, onlineKey(rt))
-	song := &store.Song{TrackID: rt.TrackID, Title: rt.Title, Artist: rt.Artist, Album: rt.Album, Cover: rt.Cover, DurationMS: rt.DurationMS, List: list, Online: onlineKey(rt), Source: onlineSource(rt), Origin: rt.Origin, MP3: t.MP3}
+	song := &store.Song{TrackID: rt.TrackID, Title: rt.Title, Artist: rt.Artist, Album: rt.Album, Cover: rt.Cover, DurationMS: rt.DurationMS, List: list, Online: onlineKey(rt), Source: onlineSource(rt), Origin: rt.Origin, Auto: auto, MP3: t.MP3}
 	_, err = d.Engine.Start(ctx, Request{DeviceID: q.dev, Hardware: q.hardware, Kind: "push", Track: t, Song: song, Trace: tr, Follows: over, Ended: ended, PlaybackEvent: d.playbackEvents(q.dev, rt, list), Progress: d.progressOf(q, rt)})
 	if err == nil {
 		d.started(q.dev, rt, list)
@@ -1049,6 +1073,7 @@ func (d *Dispatcher) skip(q *queue, c store.Command, hardware string, tr *live.T
 	rt.MS = time.Since(start).Milliseconds()
 	list := q.list
 	d.mu.Lock()
+	q.byHand() // it has had its turn
 	if q.aside {
 		list = ""
 	}
@@ -1173,7 +1198,7 @@ func (d *Dispatcher) SnapshotContinuation(dev string, current Item) ([]Item, int
 			}
 		}
 	}
-	var items []Item
+	items := make([]Item, 0, len(q.ids)+len(q.wishes)+1)
 	for _, id := range q.ids[:pos] {
 		if it, ok := item(id); ok {
 			items = append(items, it)
@@ -1191,7 +1216,21 @@ func (d *Dispatcher) SnapshotContinuation(dev string, current Item) ([]Item, int
 			items = append(items, it)
 		}
 	}
-	return items, at, Continuation{List: q.list, Mode: q.mode, Drift: q.drift, PlaylistID: q.playlistID, SessionMS: q.sessionMS}
+	return items, at, q.scope()
+}
+
+// Scope is what SnapshotContinuation tells beside the songs.
+func (d *Dispatcher) Scope(dev string) Continuation {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if q := d.queues[dev]; q != nil {
+		return q.scope()
+	}
+	return Continuation{}
+}
+
+func (q *queue) scope() Continuation {
+	return Continuation{List: q.list, Mode: q.mode, Drift: q.drift, PlaylistID: q.playlistID, SessionMS: q.sessionMS}
 }
 
 // sameItem says whether slot id of a queue holds the song current.
@@ -1308,7 +1347,11 @@ func (d *Dispatcher) PlayCollection(ctx context.Context, dev store.Device, list 
 	q.order = slices.Clone(q.ids)
 	picked := index >= 0
 	at := max(index, 0)
-	if scope.Mode == "" && d.PlayMode(ctx, dev.DeviceID) == ModeShuffle {
+	mode := scope.Mode
+	if mode == "" {
+		mode = d.savedMode(ctx, dev.DeviceID)
+	}
+	if scope.Mode == "" && mode == ModeShuffle {
 		if picked {
 			q.ids[0], q.ids[at] = q.ids[at], q.ids[0]
 			rest := q.ids[1:]
@@ -1323,7 +1366,7 @@ func (d *Dispatcher) PlayCollection(ctx context.Context, dev store.Device, list 
 		tries = min(10, len(q.ids))
 	}
 	// 按顺序放一次的到尾就停，不绕回第一首：听到最后一集的人不该又从头听起。
-	if mode := cmp.Or(scope.Mode, d.PlayMode(ctx, dev.DeviceID)); mode == ModeOrder {
+	if mode == ModeOrder {
 		tries = min(tries, len(q.ids)-at)
 	}
 	var last error

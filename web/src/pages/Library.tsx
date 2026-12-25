@@ -15,12 +15,14 @@ import { More, useGrow } from '../components/More';
 import { Notice } from '../components/Notice';
 import { ListAbout } from '../components/ListAbout';
 import { Play, PlaybackTarget, usePlayOn } from '../components/Play';
-import { EntryMenu } from '../components/EntryMenu';
+import { EntryMenu, entryHere } from '../components/EntryMenu';
+import { MVTag } from '../components/MV';
 import { TrackMenu } from '../components/TrackMenu';
 import { Sheet } from '../components/Sheet';
 import { Pick } from '../components/Pick';
 import { SourceIcon } from '../components/SourceIcon';
 import { useToast } from '../components/Toast';
+import { trackHere } from '../here';
 import type { ListPlayback } from '../playback';
 import { day, length } from '../copy';
 import { Singers } from '../components/Singers';
@@ -41,7 +43,7 @@ export function Library({ place, devices, navigate }: { place: Place; devices: D
   if (place.kind === 'folders' || place.kind === 'folder') return <FoldersPage folderId={place.kind === 'folder' ? place.id : undefined} {...props} />;
   if (place.kind === 'artists' || place.kind === 'albums' || place.kind === 'tracks') return <Catalog kind={place.kind} place={place} {...props} />;
   return <>
-    {(!localPlayer() || place.kind) && <div className="library-output">{localPlayer() ? <QueueButton /> : <PlaybackTarget devices={devices} />}</div>}
+    {(!localPlayer() || place.kind) && <div className={`library-output ${place.kind ? '' : 'is-front'}`}>{localPlayer() ? <QueueButton /> : <PlaybackTarget devices={devices} />}</div>}
     {place.kind === 'album' ? <AlbumPage key={place.id} id={place.id!} {...props} />
       : place.kind === 'artist' ? <ArtistPage key={place.id} name={place.id!} {...props} />
       : place.kind === 'favorites' ? <FavoritesPage {...props} />
@@ -53,6 +55,10 @@ export function Library({ place, devices, navigate }: { place: Place; devices: D
 
 // Coming back from an album or a singer should find the same page; a new visit gets a new draw, if the last is some minutes old.
 let keptShelf: Shelf | null = null;
+// 随手翻到的：同一个 seed 是同一轮，from 是翻到第几首。一次取 12 首，宽屏一排只摆得下 6 首（app.css .paged）。
+const newFlip = () => ({ seed: Math.floor(Math.random() * 2 ** 48), from: 0 });
+let flip = newFlip();
+const flipBy = () => (matchMedia('(min-width: 761px)').matches ? 6 : 12);
 let keepNext = false;
 // What was last known shows at once while it is asked for again.
 let keptLib: LibraryStatus | null = null, keptFn: FeiniuInfo | null = null, keptAt = 0;
@@ -121,7 +127,7 @@ export function Tracks({ tracks, from, devices, numbered = false, showAlbum = fa
   return (
     <ol className={`tracks ${paged ? 'paged' : ''} ${selecting ? 'is-selecting' : ''}`.trim()}>
       {tracks.map((t, i) => {
-        const what = { ...from, start: t.id };
+        const what = 'collection' in from ? { ...from, start: t.id, song: trackHere(t) } : { ...from, start: t.id };
         const picked = selecting && selection.selected.has(t.id);
         const cls = [on.has(t.id) ? 'on-now' : '', picked ? 'is-selected' : ''].filter(Boolean).join(' ') || undefined;
         return (
@@ -155,6 +161,7 @@ export function Tracks({ tracks, from, devices, numbered = false, showAlbum = fa
             <span className="track-name">
               <b>{on.get(t.id) && <em className="eq" aria-hidden="true"><u /><u /><u /></em>}{t.title}</b>
               <small>
+                {!selecting && <MVTag song={t} />}
                 <Singers name={t.artist} besides={by} to={(a) => `#/library/artist/${encodeURIComponent(a)}`} go={(a) => { if (!selecting) navigate({ page: 'library', kind: 'artist', id: a }); }} />
                 {showAlbum && t.album && (t.album_id ? <a href={`#/library/album/${t.album_id}`} onClick={(e) => { e.preventDefault(); if (!selecting) navigate({ page: 'library', kind: 'album', id: t.album_id }); }}>{t.album}</a> : <span>{t.album}</span>)}
               </small>
@@ -277,7 +284,7 @@ function PlaylistsPage({ devices, navigate }: { devices: Device[]; navigate: Nav
   const hit = lists?.filter((l) => l.name.toLowerCase().includes(q.trim().toLowerCase())) ?? [];
   return (
     <article className="artist">
-      <Back navigate={navigate} />
+      <Back navigate={navigate} title="歌单" />
       <header className="list-head list-head-bar">
         <div className="list-head-title">
           <h1>歌单</h1>
@@ -382,8 +389,8 @@ function FavoritesPage({ devices, navigate }: { devices: Device[]; navigate: Nav
   const collection = { source: 'favorites' as const, id: source || undefined };
   return (
     <article className="artist">
-      <Back navigate={navigate} />
-      <header className="fixed-head list-overview">
+      <Back navigate={navigate} title="收藏的" />
+      <header className="fixed-head list-overview fav-head">
         <EditableListCover id="favorites" title="我的收藏" />
         <div><div className="list-head"><h1>收藏的</h1>{fav && <span className="num">{total.toLocaleString('zh-CN')} 首</span>}{total > 0 && <Play what={{ collection }} title="收藏" devices={devices} label="播放收藏" />}{total > 0 && <PlaylistExportButton id="favorites" name="我的收藏" />}</div><ListAbout about={fav?.about} /></div>
       </header>
@@ -505,7 +512,7 @@ function PlaylistPage({ guid, devices, navigate }: { guid: string; devices: Devi
   };
   return (
     <article className="artist">
-      <Back navigate={navigate} />
+      <Back navigate={navigate} title="歌单" />
       {error && <Notice tone="error" title={error} />}
       {!list && !error && <div className="boot"><span className="spinner" /></div>}
       {list && <>
@@ -515,7 +522,10 @@ function PlaylistPage({ guid, devices, navigate }: { guid: string; devices: Devi
             <p className="fixed-kind">{list.local ? 'TrackFerry 本地歌单' : list.from || '曲库歌单'}</p>
             <div className="list-head"><h1>{list.name}</h1><span className="num">{list.total.toLocaleString('zh-CN')} 首</span>{list.total > 0 && <Play what={from} title={`歌单${list.name}`} devices={devices} label={list.resume ? '继续播放' : '播放歌单'} />}</div>
             <ListAbout about={list.about} />
-            {list.resume && <div className="fixed-acts"><small className="muted">上次听到第 {list.resume.index + 1} 首 · {list.resume.title} · {length(list.resume.position_ms)}</small><Play what={{ ...from, ref: list.entries.find((e) => e.state !== 'missing')?.ref }} title={`从头播放${list.name}`} devices={devices} label="从头播放" /></div>}
+            {list.resume && (() => {
+              const first = list.entries.find((e) => e.state !== 'missing');
+              return <div className="fixed-acts"><small className="muted">上次听到第 {list.resume.index + 1} 首 · {list.resume.title} · {length(list.resume.position_ms)}</small><Play what={{ ...from, ref: first?.ref, song: first && entryHere(first) }} title={`从头播放${list.name}`} devices={devices} label="从头播放" /></div>;
+            })()}
             <div className="fixed-acts">
               {list.total > 0 && <PlaylistExportButton id={guid} name={list.name} />}
               {list.local && canManage && (
@@ -579,6 +589,7 @@ function Front({ devices, navigate }: { devices: Device[]; navigate: Nav }) {
   const [shelf, setShelf] = useState<Shelf | null>(() => (keepNext || Date.now() - keptAt < DRAW ? keptShelf : null));
   const fresh = useRef(!shelf);
   const [drawing, setDrawing] = useState(false);
+  const [toast, say] = useToast();
   useEffect(() => { keepNext = false; }, []);
   const [lib, setLib] = useState<LibraryStatus | null>(keptLib);
   const [foldersReady, setFoldersReady] = useState(false);
@@ -603,12 +614,11 @@ function Front({ devices, navigate }: { devices: Device[]; navigate: Nav }) {
         setLib(keptLib = l.library);
         setFoldersReady(!!l.folders_enabled && !!l.folders_available);
         setFn(keptFn = f);
-        if (!l.library.running) {
-          const s = await api.shelf();
+        // Every draw differs; keep the one already on screen.
+        if (!l.library.running && (fresh.current || !keptShelf || (await api.shelf()).albums !== keptShelf.albums)) {
+          const s = await api.shelf(flip.seed, flip.from);
           if (!on) return;
-          // Every draw differs; keep the one already on screen.
-          if (fresh.current || !keptShelf || keptShelf.albums !== s.albums) {
-            fresh.current = false; keptShelf = s; keptAt = Date.now(); setShelf(s); }
+          fresh.current = false; keptShelf = s; keptAt = Date.now(); setShelf(s);
           keep(s.newest); keep(s.wall);
         }
         setError(null);
@@ -624,7 +634,12 @@ function Front({ devices, navigate }: { devices: Device[]; navigate: Nav }) {
   const redraw = async () => {
     setDrawing(true);
     try {
-      const s = await api.shelf();
+      // 沿这一轮往后翻，翻完才重新洗牌：不会总翻到同几首，也不漏
+      const from = flip.from + flipBy(), over = from >= (shelf?.round ?? 0);
+      const to = over ? newFlip() : { ...flip, from };
+      const s = await api.shelf(to.seed, to.from);
+      flip = to;
+      if (over && shelf?.round) say({ tone: 'ok', text: '这一轮翻完了，换了一轮新的' });
       keptShelf = s;
       keptAt = Date.now();
       setShelf(s);
@@ -696,7 +711,7 @@ function Front({ devices, navigate }: { devices: Device[]; navigate: Nav }) {
           <Favorites devices={devices} navigate={navigate} />
           <Playlists devices={devices} navigate={navigate} />
           {shelf?.picks && shelf.picks.length > 0 && (
-            <section className="shelf">{wall ? <h2>随手翻到的</h2> : <div className="shelf-head"><h2>随手翻到的</h2><div className="redraw">{pills}</div></div>}<Tracks key={shelf.picks[0].id} tracks={shelf.picks} from={{ picks: { list: '随手翻到的', tracks: shelf.picks } }} devices={devices} showAlbum paged navigate={navigate} /></section>
+            <section className="shelf">{wall ? <h2>随手翻到的</h2> : <div className="shelf-head"><h2>随手翻到的</h2><div className="redraw">{pills}</div></div>}<Tracks key={shelf.picks[0].id} tracks={shelf.picks} from={{ picks: { list: '随手翻到的', tracks: shelf.picks, seed: flip.seed } }} devices={devices} showAlbum paged navigate={navigate} /></section>
           )}
           {!!shelf?.albums && (
             <section className="shelf">
@@ -716,6 +731,7 @@ function Front({ devices, navigate }: { devices: Device[]; navigate: Nav }) {
           )}
           {lib.tracks > 0 && !running && <AllSongs total={lib.tracks} devices={devices} navigate={navigate} />}
         </>
+        {toast}
 
     </div>
   );
@@ -728,7 +744,7 @@ const catalogSortLabels: Record<CatalogSort, string> = { added: '最近收录', 
 
 /**
  * 曲库最下方的「全部歌曲」：滚到附近才去要第一页，一页 50 首，翻页只换这 50 首；
- * 几万首的曲库也只有一页在页面上，播放也只排这一页。
+ * 几万首的曲库也只有一页在页面上。电视只排这一页，其他输出从点的那首起放整个曲库。
  */
 function AllSongs({ total, devices, navigate }: { total: number; devices: Device[]; navigate: Nav }) {
   const box = useRef<HTMLElement>(null);
@@ -782,7 +798,7 @@ function AllSongs({ total, devices, navigate }: { total: number; devices: Device
       {error && <div className="catalog-state catalog-error" role="alert"><p>{error}</p><button className="btn" onClick={() => setRetry((v) => v + 1)}>重试</button></div>}
       {!view && !error && <div className="catalog-state muted" role="status"><span className="spinner spinner-tiny" aria-hidden="true" />正在加载歌曲…</div>}
       {view && view.items.length > 0 && <div className={data ? undefined : 'all-songs-stale'}>
-        <Tracks key={`${view.page}/${sort}`} tracks={view.items} from={{ picks: { list: '全部歌曲', tracks: view.items, whole: true } }} devices={devices} showAlbum navigate={navigate} selection={batch.selection} />
+        <Tracks key={`${view.page}/${sort}`} tracks={view.items} from={{ picks: { list: '全部歌曲', tracks: view.items, all: sort } }} devices={devices} showAlbum navigate={navigate} selection={batch.selection} />
       </div>}
       <BatchActionBar batch={batch} />
       {view && view.pages > 1 && (
@@ -861,7 +877,7 @@ function Catalog({ kind, place, devices, navigate }: { kind: CatalogKind; place:
   return (
     <article className="artist catalog">
       <div className="catalog-top">
-        <CatalogLink to={{ page: 'library' }} navigate={navigate} className="back"><Chevron back />曲库</CatalogLink>
+        <CatalogLink to={{ page: 'library' }} navigate={navigate} className="back"><Chevron back />曲库</CatalogLink><span className="row-title" aria-hidden="true">全部{title}</span>
         {localPlayer() ? <QueueButton /> : <PlaybackTarget devices={devices} />}
       </div>
       <header className="catalog-head">
@@ -902,7 +918,7 @@ function Catalog({ kind, place, devices, navigate }: { kind: CatalogKind; place:
       {!data && !error && <div className="catalog-state muted" role="status"><span className="spinner spinner-tiny" aria-hidden="true" />正在加载{title}…</div>}
       {data?.total === 0 && <p className="catalog-state muted">曲库里还没有{title}。</p>}
       {data && data.total > 0 && kind === 'tracks' && (
-        <Tracks key={`${key}`} tracks={data.items as Track[]} from={{ picks: { list: '全部歌曲', tracks: data.items as Track[], whole: true } }} devices={devices} showAlbum navigate={navigate} selection={batch.selection} />
+        <Tracks key={`${key}`} tracks={data.items as Track[]} from={{ picks: { list: '全部歌曲', tracks: data.items as Track[], all: sort === 'name' ? 'name' : 'added' } }} devices={devices} showAlbum navigate={navigate} selection={batch.selection} />
       )}
       {kind === 'tracks' && <BatchActionBar batch={batch} />}
       {data && data.total > 0 && kind !== 'tracks' && (
@@ -933,8 +949,9 @@ function Catalog({ kind, place, devices, navigate }: { kind: CatalogKind; place:
   );
 }
 
-function Back({ navigate }: { navigate: Nav }) {
-  return <button className="back" onClick={() => (history.length > 1 ? history.back() : navigate({ page: 'library' }))}><svg viewBox="0 0 18 14" width="18" height="14" aria-hidden="true"><path d="M17 7H2M8 1L2 7l6 6" fill="none" stroke="currentColor" strokeWidth="2" /></svg>曲库</button>;
+/** title 只在飞牛 App 里和返回排在一行（fnos.css）；别处页面里自己有标题。 */
+function Back({ navigate, title }: { navigate: Nav; title: string }) {
+  return <><button className="back" onClick={() => (history.length > 1 ? history.back() : navigate({ page: 'library' }))}><svg viewBox="0 0 18 14" width="18" height="14" aria-hidden="true"><path d="M17 7H2M8 1L2 7l6 6" fill="none" stroke="currentColor" strokeWidth="2" /></svg>曲库</button><span className="row-title" aria-hidden="true">{title}</span></>;
 }
 
 /** How an album's songs are listed (#54), kept on this device: the album's own order, or by title. */
@@ -969,14 +986,19 @@ function AlbumPage({ id, devices, navigate }: { id: string; devices: Device[]; n
     catch (e) { setError((e as Error).message); }
     finally { setSorting(false); }
   };
-  if (!album) return <>{error ? <><Back navigate={navigate} /><Notice tone="error" title={error} /></> : <div className="boot"><span className="spinner" /></div>}</>;
+  if (!album) return (
+    <article className="artist">
+      <Back navigate={navigate} title="专辑" />
+      {error ? <Notice tone="error" title={error} /> : <div className="boot"><span className="spinner" /></div>}
+    </article>
+  );
   const total = tracks?.reduce((a, t) => a + t.duration_ms, 0) ?? 0;
   const from = { collection: { source: 'album' as const, id }, snapshot: tracks ? { list: `专辑“${album.name}”`, tracks, playlistID: listening?.remember ? `libalbum:${id}` : undefined, ordered: listening?.ordered } : undefined };
   const resume = data?.resume;
   return (
     <article className="album">
       <div className="album-side">
-        <Back navigate={navigate} />
+        <Back navigate={navigate} title="专辑" />
         <Cover className="hero" cover={album.cover} title={album.name} artist={album.artist} size={1024} eager />
       </div>
       <div className="album-main">
@@ -1025,7 +1047,7 @@ function ArtistPage({ name, devices, navigate }: { name: string; devices: Device
   useBackdrop(tracks ? songPicture({ title: name, cover: lead?.cover }) : undefined);
   return (
     <article className="artist">
-      <Back navigate={navigate} />
+      <Back navigate={navigate} title="歌手" />
       <header className="artist-head">
         <Cover key={lead?.cover} className="hero" cover={lead?.cover} title={name} size={600} eager />
         <div><h1>{name}</h1>{tracks && <p className="album-by"><span className="num">{tracks.length.toLocaleString('zh-CN')} 首，{list.length} 张专辑</span>{tracks.length > 0 && <Play what={from} title={`${name}的歌`} devices={devices} label="播放这位歌手" />}</p>}</div>
@@ -1118,7 +1140,7 @@ function MissingPage({ navigate }: { navigate: Nav }) {
   };
   return (
     <article className="artist">
-      <Back navigate={navigate} />
+      <Back navigate={navigate} title="缺歌清单" />
       <header className="lack-head">
         <div><h1>缺歌清单</h1><p>最近在线放过、曲库还没有的歌。补进曲库后自动消失。</p></div>
         {!!songs?.length && (
@@ -1301,7 +1323,7 @@ function MixedEntries({ entries, collection, devices, navigate, list }: { entrie
       <EntryRow key={e.ref} e={e} i={i} from={collection} devices={devices} navigate={navigate} list={list} ranked={false} current={current.get(e.track?.id ?? 0)} busy={pressed === e.ref} failed={false} onPlay={async () => {
         if (player.busy) return;
         setPressed(e.ref);
-        try { await player.go({ collection, ref: e.ref }); } finally { setPressed(''); }
+        try { await player.go({ collection, ref: e.ref, song: entryHere(e) }); } finally { setPressed(''); }
       }} />
     ))}</ol>
     {player.toast}
@@ -1321,7 +1343,7 @@ function EntryRow({ e, i, from, devices, ranked, navigate, onPlay, busy, failed,
       <i className="entry-cover"><Cover cover={t?.cover ?? e.cover} title={e.title} artist={e.artist} /></i>
       <span className="entry-name">
         <button type="button" className="entry-play" onClick={() => (e.state === 'missing' ? look() : onPlay())} aria-label={`从《${e.title}》开始放`}><b>{current && <em className="eq" aria-hidden="true"><u /><u /><u /></em>}{e.title}</b></button>
-        <small><Singers name={e.artist} to={(a) => `#/library/artist/${encodeURIComponent(a)}`} go={(a) => { if (!t) { look(); return; } navigate({ page: 'library', kind: 'artist', id: a }); }} />{e.locations?.length ? ` · ${e.locations.map((place) => place.name).join('、')}` : ''}{e.why && <em className="why"> · {e.why}，放的时候跳过</em>}</small>
+        <small>{t && <MVTag song={t} />}<Singers name={e.artist} to={(a) => `#/library/artist/${encodeURIComponent(a)}`} go={(a) => { if (!t) { look(); return; } navigate({ page: 'library', kind: 'artist', id: a }); }} />{e.locations?.length ? ` · ${e.locations.map((place) => place.name).join('、')}` : ''}{e.why && <em className="why"> · {e.why}，放的时候跳过</em>}</small>
       </span>
       <span className={`entry-state st-${state}`} title={e.why || (src ? sourceTooltip(src.source, src.origin, src.key) : undefined)}>
         {!failed && !e.why && src ? (
@@ -1332,7 +1354,7 @@ function EntryRow({ e, i, from, devices, ranked, navigate, onPlay, busy, failed,
         ) : stateWord(e, failed)}
       </span>
       <span className="num entry-len">{length(t?.duration_ms ?? e.duration_ms)}</span>
-      <EntryMenu e={e} from={e.state === 'missing' ? null : { collection: from, ref: e.ref }} devices={devices} navigate={navigate} list={list} />
+      <EntryMenu e={e} from={e.state === 'missing' ? null : { collection: from, ref: e.ref, song: entryHere(e) }} devices={devices} navigate={navigate} list={list} />
     </li>
   );
 }
@@ -1357,7 +1379,7 @@ function FixedListPage({ id, devices, navigate }: { id: string; devices: Device[
   const playFrom = async (e: ListEntry) => {
     if (player.busy) return;
     setPressed(e.ref);
-    const ok = await player.go({ collection: from, ref: e.ref });
+    const ok = await player.go({ collection: from, ref: e.ref, song: entryHere(e) });
     setPressed('');
     if (!ok) setFailed((x) => new Set(x).add(e.ref));
   };
@@ -1386,7 +1408,7 @@ function FixedListPage({ id, devices, navigate }: { id: string; devices: Device[
   const l = d?.list, s = d?.summary;
   return (
     <article className="artist">
-      <Back navigate={navigate} />
+      <Back navigate={navigate} title={shelf === 'album' ? '专辑' : shelf === 'artist' ? '歌手' : chart ? '榜单' : '歌单'} />
       {error && <Notice tone="error" title={error} />}
       {!d && !error && <div className="boot"><span className="spinner" /></div>}
       {l && s && <>

@@ -22,8 +22,11 @@ export interface TVOutput extends TVDevice { online: boolean; playback: TVPlayba
 export type CastKind = 'dlna' | 'chromecast';
 export interface CastDevice { id: string; name: string; kind: CastKind; model?: string; on: boolean; present: boolean; online: boolean }
 export interface CastListing { devices: CastDevice[]; scanning: boolean; last_ms?: number; error?: string }
-export interface TVSnapshot { playback: TVPlayback; items: TVTrack[] }
-export interface TVCommand extends QueueScope { action: 'load' | 'insert' | 'play' | 'pause' | 'stop' | 'next' | 'previous' | 'seek' | 'jump' | 'mode' | 'remove' | 'volume'; items?: TVRef[]; index?: number; position_ms?: number; mode?: PlayMode; volume?: number; revision?: string; entry?: string; queue_mode?: 'next' | 'last'; source?: string; source_id?: string; name?: string; track_id?: number; ref?: string; from_start?: boolean; only?: string; order?: string; track_ids?: number[] }
+/** whole false: the list is too long to send, and items holds only the song that is on. */
+export interface TVSnapshot { playback: TVPlayback; items: TVTrack[]; whole?: false }
+/** What another output plays, for a list too long to go through this page: the server hands it on itself. */
+export interface RelayFrom { output?: string; /** this device's own list, instead of output */ session?: string; run_id?: number; revision?: string; entry?: string; swap?: TVRef }
+export interface TVCommand extends QueueScope { action: 'load' | 'insert' | 'play' | 'pause' | 'stop' | 'next' | 'previous' | 'seek' | 'jump' | 'mode' | 'remove' | 'volume'; items?: TVRef[]; index?: number; position_ms?: number; mode?: PlayMode; volume?: number; revision?: string; entry?: string; queue_mode?: 'next' | 'last'; source?: string; source_id?: string; name?: string; track_id?: number; ref?: string; from_start?: boolean; only?: string; order?: string; track_ids?: number[]; from?: RelayFrom }
 export interface TVResult { id: string; state: 'pending' | 'done' | 'failed' | 'superseded'; message?: string }
 
 export interface AnnounceSpeaker { id: string; name: string; hardware: string; playing: boolean; stereo: boolean }
@@ -112,6 +115,10 @@ export type HookTemplateFields = Partial<Record<HookEvent, string[]>>;
 /** What can be sent to a speaker to play. */
 export type Collection =
   | { source: 'library_random' }
+  /** 随手翻到的一整轮，同一个 seed 是同一轮；只有本机会用 */
+  | { source: 'shelf'; seed: number }
+  /** every song of the library, as 「全部歌曲」 orders them; not for a television that holds its own list */
+  | { source: 'library'; order: 'added' | 'name' }
   | { source: 'favorites'; id?: string }
   | { source: 'playlist' | 'album'; id: string; /** only the library's songs of the list */ only?: 'library'; /** an album's songs by their titles */ order?: 'title' }
   | { source: 'folder'; id: string; from_start?: boolean; only?: 'direct' | 'recursive'; order?: 'source' | 'title' | 'added' }
@@ -182,6 +189,8 @@ export interface Device {
   first_seen_at: string;
   last_seen_at: string;
   in_account: boolean;
+  /** It left the account, or Xiaomi's last answer was an account without speakers. */
+  deletable?: boolean;
   /** config.yaml permits choosing takeover for this speaker. */
   takeover_allowed: boolean;
   /** Wake can be pressed from here. */
@@ -459,7 +468,7 @@ export interface Track {
 export interface Album { id: string; name: string; artist: string; cover: string; tracks: number; added_ms: number }
 export interface Artist { name: string; cover: string; tracks: number }
 export interface CatalogPage<T> { items: T[]; page: number; pages: number; total: number }
-export interface Shelf { newest: Album[] | null; wall: Album[] | null; artists: Artist[] | null; favorites: Track[] | null; picks: Track[] | null; albums: number }
+export interface Shelf { newest: Album[] | null; wall: Album[] | null; artists: Artist[] | null; favorites: Track[] | null; picks: Track[] | null; /** 这一轮共几首 */ round?: number; albums: number }
 
 export interface FeiniuServer { base: string; name: string; version: string; gate: boolean }
 export interface FeiniuDiscovery {
@@ -651,6 +660,11 @@ export const songsIn = (r: ScanReport | null | undefined) => (r?.roots ?? []).re
 
 /** A folder read besides the music folder; name is its top-level folder in the library. */
 export interface ExtraFolder { name: string; dir: string; readable: boolean; error?: string }
+/** 配给一首歌的视频。video、audio 是编码，空的是不知道。 */
+export interface MVItem { id: number; name: string; container: string; video: string; audio: string; width: number; height: number; duration_ms: number; size: number; auto: boolean }
+export interface MVFolder { dir: string; videos: number; error?: string }
+/** folders：另外指定的；auto：自动找的音乐文件夹；covered：刚才要加、其实已经会自动找的；scanning：后台还在扫文件夹或读视频信息 */
+export interface MVFolders { folders: MVFolder[]; auto?: MVFolder[]; covered?: string[]; scanning?: boolean }
 export interface FolderChange { folder_extra: ExtraFolder[]; folder: MusicFolder; use: LibrarySources; library: LibraryStatus }
 export interface FolderBrowse { dir: string; parent: string; dirs: { name: string; path: string }[]; authorized: { name: string; path: string }[] }
 
@@ -877,7 +891,7 @@ export interface TakeoverRun {
   device_name: string;
   command_id?: number;
   kind: 'test' | 'command' | 'push';
-  song?: { track_id: number; title: string; artist: string; album?: string; cover?: string; duration_ms?: number; list?: string; online?: string; source?: string; origin?: string; mp3?: boolean };
+  song?: { track_id: number; title: string; artist: string; album?: string; cover?: string; duration_ms?: number; list?: string; online?: string; source?: string; origin?: string; auto?: boolean; mp3?: boolean };
   source: string;
   started_ms: number;
   upstream_ms?: number;
@@ -1068,7 +1082,7 @@ export function setUnauthorizedHandler(f: () => void) {
   onUnauthorized = f;
 }
 
-async function request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal, cache?: RequestCache, negotiated = false): Promise<T> {
+async function request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal, cache?: RequestCache, negotiated = false, keepalive = false): Promise<T> {
   const headers: Record<string, string> = { 'X-Requested-With': 'trackferry' };
   const version = experienceVersion();
   if (!remoteEnabled() && /^\/api\/(?:devices|tv|cast|observer|commands|takeover|xiaomi|alarms|playing|listening|sources|acquire|feiniu|library\/missing|intent|route|public-url|home|live|announce|push)(?:[/?]|$)/.test(path))
@@ -1084,6 +1098,7 @@ async function request<T>(method: string, path: string, body?: unknown, signal?:
       credentials: 'same-origin',
       signal,
       cache,
+      keepalive,
       body: file ?? (body === undefined ? undefined : JSON.stringify(body)),
     });
   } catch (error) {
@@ -1166,11 +1181,13 @@ export const api = {
     request<NativeAppPackage>('POST', `/api/client/v1/update/app?${nativeUpdateQuery(platform)}`, undefined, signal),
   tech: (ref: { track?: number; online?: string; kbps?: number; codec?: string }, signal?: AbortSignal) => request<SongTech>('GET', `/api/tech?${ref.track ? `track=${ref.track}${ref.kbps ? `&kbps=${ref.kbps}${ref.codec === 'aac' ? '&codec=aac' : ''}` : ''}` : `online=${encodeURIComponent(ref.online ?? '')}`}`, undefined, signal),
   versions: (title: string, artist: string, fresh = false, signal?: AbortSignal) => request<{ versions: SongVersion[] }>('GET', `/api/versions?${new URLSearchParams({ title, artist, ...(fresh ? { fresh: '1' } : {}) })}`, undefined, signal),
-  speakerHandoff: (id: string, signal?: AbortSignal) => request<QueueScope & { run_id: number; items: TVRef[]; tracks: TVTrack[]; index: number; position_ms: number; mode: PlayMode }>('GET', `/api/devices/${encodeURIComponent(id)}/handoff`, undefined, signal),
-  speakerReceive: (id: string, items: TVRef[], index: number, position_ms: number, scope: QueueScope & { mode: PlayMode }, signal?: AbortSignal) => request<{ run_id: number; took?: string }>('POST', `/api/devices/${encodeURIComponent(id)}/handoff`, { items, index, position_ms, ...scope }, signal),
+  speakerHandoff: (id: string, signal?: AbortSignal) => request<QueueScope & { run_id: number; items: TVRef[]; tracks: TVTrack[]; index: number; position_ms: number; mode: PlayMode; whole?: false }>('GET', `/api/devices/${encodeURIComponent(id)}/handoff?relay=1`, undefined, signal),
+  speakerReceive: (id: string, queue: { items: TVRef[]; index: number } | { from: RelayFrom }, position_ms: number, scope: QueueScope & { mode: PlayMode }, signal?: AbortSignal) => request<{ run_id: number; took?: string }>('POST', `/api/devices/${encodeURIComponent(id)}/handoff`, { ...queue, position_ms, ...scope }, signal),
   speakerHandoffPause: (id: string, run_id: number, signal?: AbortSignal) => request<void>('POST', `/api/devices/${encodeURIComponent(id)}/handoff/pause`, { run_id }, signal),
   tvOutputs: (signal?: AbortSignal) => request<{ devices: TVOutput[]; now_ms?: number; pairing?: { id: string; name: string } | null }>('GET', '/api/tv/outputs', undefined, signal),
-  tvSnapshot: (id: string, signal?: AbortSignal) => request<TVSnapshot>('GET', `/api/tv/outputs/${encodeURIComponent(id)}/snapshot`, undefined, signal),
+  tvSnapshot: (id: string, signal?: AbortSignal) => request<TVSnapshot>('GET', `/api/tv/outputs/${encodeURIComponent(id)}/snapshot?relay=1`, undefined, signal),
+  /** QUEUE_PAGE songs of what an output plays, from one place of its list on. */
+  tvSnapshotPage: (id: string, from: number, signal?: AbortSignal) => request<{ playback: TVPlayback; from: number; items: TVTrack[] }>('GET', `/api/tv/outputs/${encodeURIComponent(id)}/snapshot?from=${from}`, undefined, signal),
   tvCommand: (id: string, command: TVCommand, signal?: AbortSignal) => request<TVResult>('POST', `/api/tv/outputs/${encodeURIComponent(id)}/commands`, command, signal),
   tvCommandStatus: (id: string, command: string, signal?: AbortSignal) => request<TVResult>('GET', `/api/tv/outputs/${encodeURIComponent(id)}/commands/${encodeURIComponent(command)}`, undefined, signal),
   tvCancel: (id: string, command: string) => request<void>('DELETE', `/api/tv/outputs/${encodeURIComponent(id)}/commands/${encodeURIComponent(command)}`),
@@ -1239,13 +1256,20 @@ export const api = {
   observer: () => request<ObserverStatus>('GET', '/api/observer'),
   commands: (before = 0, limit = 50) => request<{ commands: Command[] }>('GET', `/api/commands?limit=${limit}${before ? `&before=${before}` : ''}`),
   setNativeNote: (id: number, native_note: NativeNote) => request<Command>('PATCH', `/api/commands/${id}`, { native_note }),
-  takeoverRuns: (limit = 10) => request<{ runs: TakeoverRun[]; stream_ready: boolean }>('GET', `/api/takeover/runs?limit=${limit}`),
+  takeoverRuns: (limit = 10, extra: { device_id?: string; keep_requests?: '1' } = {}) => request<{ runs: TakeoverRun[]; stream_ready: boolean }>('GET', `/api/takeover/runs?${new URLSearchParams({ limit: `${limit}`, ...extra })}`),
   takeoverTest: (id: string, source: 'tone' | 'library') => request<TakeoverRun>('POST', `/api/devices/${encodeURIComponent(id)}/takeover-test`, { source }),
   library: () => request<{ library: LibraryStatus; every_minutes: number; sources: SourceHealth[]; quality?: Quality; folder?: MusicFolder; use?: LibrarySources; fill?: FillStatus; ffmpeg?: boolean; server_mp3?: boolean; cast_mp3?: boolean; folders_enabled?: boolean; folders_available?: boolean; folder_configured_dir?: string; folder_env_dir?: string; folder_main_dir?: string; folder_extra?: ExtraFolder[]; packaged?: boolean }>('GET', '/api/library'),
   setLibrarySource: (which: 'feiniu' | 'folder', on: boolean) => request<{ sources: LibrarySources }>('PUT', '/api/library/sources', { [which]: on }),
   setFoldersEnabled: (enabled: boolean) => request<{ folders_enabled: boolean; folders_available: boolean }>('PUT', '/api/library/folders/setting', { enabled }),
   addFolder: (dir: string) => request<FolderChange>('POST', '/api/library/folder/extra', { dir }),
   removeFolder: (name: string) => request<FolderChange>('DELETE', `/api/library/folder/extra/${encodeURIComponent(name)}`),
+  mvList: () => request<{ rev: string; tracks: number[] }>('GET', '/api/mv'),
+  mvOf: (track: number, signal?: AbortSignal) => request<{ items: MVItem[] }>('GET', `/api/mv/${track}`, undefined, signal),
+  /** video：指定的视频；0 不要；null 恢复自动 */
+  setMV: (track: number, video: number | null) => request<{ items: MVItem[] }>('PUT', `/api/mv/${track}`, { video }),
+  mvPool: (q: string, signal?: AbortSignal) => request<{ items: MVItem[]; total: number }>('GET', `/api/mv/pool?q=${encodeURIComponent(q)}`, undefined, signal),
+  mvFolders: () => request<MVFolders>('GET', '/api/mv/folders'),
+  setMVFolders: (folders: string[]) => request<MVFolders>('PUT', '/api/mv/folders', { folders }),
   browseFolders: (dir: string) => request<FolderBrowse>('GET', `/api/library/folder/browse?dir=${encodeURIComponent(dir)}`),
   setFolderDir: (dir: string, move = false) => request<{ dir: string; folder_configured_dir: string; folder: MusicFolder; use: LibrarySources; library: LibraryStatus }>('PUT', '/api/library/folder/dir', { dir, move }),
   foldersTree: (signal?: AbortSignal) => request<FolderTreeResponse>('GET', '/api/library/folders/tree', undefined, signal),
@@ -1264,7 +1288,8 @@ export const api = {
   /** 用户名加密码登录；Jellyfin、Emby 也可以给 key（控制台里建的 API 密钥），不给密码。 */
   linkLibraryServer: (kind: MediaKind, d: { url: string; user: string; password?: string; key?: string }) => request<{ report: MediaReport; libraries?: MediaView[]; sources?: LibrarySources }>('POST', `/api/library/servers/${kind}`, d),
   unlinkLibraryServer: (kind: MediaKind) => request<{ libraries: MediaView[]; sources: LibrarySources }>('DELETE', `/api/library/servers/${kind}`),
-  shelf: () => request<Shelf>('GET', '/api/library/shelf'),
+  /** seed：随手翻到的歌取这一轮从 from 起的 12 首；不带就只看专辑和歌手。 */
+  shelf: (seed?: number, from = 0) => request<Shelf>('GET', `/api/library/shelf${seed === undefined ? '' : `?seed=${seed}&from=${from}`}`),
   album: (id: string, order?: 'title') => request<{ album: Album; tracks: Track[]; listening?: PlaylistListening; random_excluded?: boolean; resume?: PlaylistResume | null; about?: ListAbout }>('GET', `/api/library/albums/${encodeURIComponent(id)}${order ? `?order=${order}` : ''}`),
   artist: (name: string) => request<{ artist?: Artist; tracks: Track[] | null }>('GET', `/api/library/artist?name=${encodeURIComponent(name)}`),
   artists: (page: number, sort: 'name' | 'tracks' | 'added', signal: AbortSignal) =>
@@ -1374,7 +1399,8 @@ export const api = {
   }),
   queuePlay: (id: string, s: Coming) => request<void>('POST', `/api/devices/${encodeURIComponent(id)}/queue`, { action: 'play', wish: s.wish, at: s.at, id: s.id }),
   queueRemove: (id: string, s: Coming | null) => request<void>('POST', `/api/devices/${encodeURIComponent(id)}/queue`, s ? { action: 'remove', wish: s.wish, at: s.at, id: s.id } : { action: 'remove', now: true }),
-  hereList: (what: { source: string; id?: string; name?: string }) => request<{ list: string; songs: HereListed[]; playlist_id?: string; listening?: PlaylistListening; resume?: PlaylistResume | null }>('GET', `/api/here?${new URLSearchParams(Object.entries(what).filter(([, v]) => v) as [string, string][])}`),
+  /** 播放会话（playSession.ts）。last：页面正要关，浏览器替它送完。 */
+  playSession: <T>(method: string, path: string, body?: unknown, last = false) => request<T>(method, path, body, undefined, undefined, false, last),
   announceTargets: () => request<AnnounceTargets>('GET', '/api/announce'),
   announce: (sound: Blob, devices: string[], volume: number, chime: boolean) => request<AnnounceJob>('POST', `/api/announce?${new URLSearchParams([...devices.map((d) => ['device', d]), ['volume', String(volume)], ['chime', chime ? '1' : '0']])}`, sound),
   announceState: (id: string) => request<AnnounceJob>('GET', `/api/announce/${encodeURIComponent(id)}`),
@@ -1427,6 +1453,8 @@ export const api = {
   onlineShelves: (kind: 'album' | 'artist', q: string, page = 1) => request<ShelfPage>('GET', `/api/library/online/${kind}s?q=${encodeURIComponent(q)}&page=${page}`),
   onlineArtistAlbums: (source: string, id: string, page = 1) => request<ShelfPage>('GET', `/api/library/online/artists/${encodeURIComponent(source)}/${encodeURIComponent(id)}/albums?page=${page}`),
   setMode: (id: string, mode: Mode) => request<Device>('PATCH', `/api/devices/${encodeURIComponent(id)}`, { mode }),
+  /** Only a speaker that is no longer in the account can be deleted. */
+  deleteDevice: (id: string) => request<void>('DELETE', `/api/devices/${encodeURIComponent(id)}`),
   setCoverAudioID: (id: string, cover_audio_id: string) => request<Device>('PATCH', `/api/devices/${encodeURIComponent(id)}`, { cover_audio_id }),
   logs: (params?: { level?: string; topic?: string; q?: string; limit?: number }) => {
     const sp = new URLSearchParams();

@@ -3,8 +3,11 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
+using TrackFerry.CoreBridge.Audio;
 using TrackFerry.CoreBridge.Data;
 using TrackFerry.CoreBridge.Models;
+using TrackFerry.CoreBridge.Native;
+using TrackFerry.CoreBridge.State;
 using Xunit;
 
 namespace TrackFerry.Desktop.Tests;
@@ -16,6 +19,8 @@ public sealed class SettingsSafetyTests
         private readonly HttpListener _listener = new();
         public HttpTrackFerryApiClient Client { get; }
         public ConcurrentQueue<(string Method, string Path, JsonElement Body)> Requests { get; } = new();
+
+        public ConcurrentQueue<string> Queries { get; } = new();
 
         public LocalApi(Func<string, (int Status, string Json)> reply)
         {
@@ -40,6 +45,7 @@ public sealed class SettingsSafetyTests
                 var path = request.Url!.AbsolutePath;
                 var body = request.HasEntityBody ? await JsonSerializer.DeserializeAsync<JsonElement>(request.InputStream) : default;
                 Requests.Enqueue((request.HttpMethod, path, body));
+                Queries.Enqueue(request.Url.Query);
                 var (status, json) = reply(path);
                 ctx.Response.StatusCode = status;
                 ctx.Response.Close(Encoding.UTF8.GetBytes(json), false);
@@ -203,6 +209,55 @@ public sealed class SettingsSafetyTests
         Assert.Equal(long.TryParse(position, out var ms) ? ms : -1, playback.PositionMs);
     }
 
+    /// <summary>音箱放超过两万首的列表：看得到正在放的歌，但手里只有一段，不能当整份接走。</summary>
+    [Fact]
+    public async Task LongSpeakerListShowsTheSongAndIsNotMoved()
+    {
+        using var api = new LocalApi(path => path switch
+        {
+            "/api/devices/d/handoff" => (200, """{"run_id":41,"items":[{"id":10}],"tracks":[{"id":10,"title":"正在放","artist":"歌手","duration_ms":200000}],"index":0,"position_ms":42000,"whole":false}"""),
+            "/api/devices/d/queue" => (200, """{"total":20040,"left":0,"wishes":[],"songs":[{"at":10,"id":9,"title":"下一首"}]}"""),
+            "/api/devices/d/control" => (200, """{"phase":"playing","volume":30}"""),
+            _ => (404, "{}")
+        });
+        var snapshot = await api.Client.GetRemotePlaybackSnapshotAsync(OutputTargetKind.XiaoAiSpeaker, "d");
+        Assert.NotNull(snapshot);
+        Assert.Equal("正在放", snapshot.Title);
+        Assert.Equal(42000, snapshot.PositionMs);
+        Assert.Equal(200000, snapshot.DurationMs);
+        Assert.Equal(20040, snapshot.Total);
+        Assert.False(snapshot.Whole);
+        Assert.Contains("?relay=1", api.Queries);
+
+        using var audio = new SynthFallbackAudioEngine();
+        var repository = new SandboxMusicRepository();
+        using var store = new PlaybackStore(audio, repository, new NetworkRouteManager(), api.Client);
+        var local = store.ActiveOutputTarget;
+        var speaker = new OutputTarget("d", "音箱", OutputTargetKind.XiaoAiSpeaker, "", true, false);
+        await store.SelectOutputTargetAsync(speaker);
+        Assert.Equal("正在放", store.CurrentTrack?.Title);
+        foreach (var target in new[] { local, speaker with { Id = "other" } })
+        {
+            Assert.False(await store.HandoffCurrentToTargetAsync(target));
+            Assert.Contains("20,000", store.HandoffRefusal(target));
+            Assert.Equal(speaker, store.ActiveOutputTarget);
+        }
+        Assert.Null(store.HandoffRefusal(speaker));
+        Assert.DoesNotContain(api.Requests, request => request.Method == "POST");
+    }
+
+    /// <summary>投屏放超过两万首的列表：给的是附近一段，同样不能接走。</summary>
+    [Fact]
+    public async Task LongCastListIsNotMoved()
+    {
+        using var api = new LocalApi(path => path == "/api/client/v1/outputs/cast-1/snapshot"
+            ? (200, """{"playback":{"phase":"playing","index":0,"count":1,"revision":"r0@5","entry":"e","current":{"title":"正在放"}},"items":[{"id":10,"title":"正在放"}],"whole":false}""")
+            : (404, "{}"));
+        var snapshot = await api.Client.GetRemotePlaybackSnapshotAsync(OutputTargetKind.DlnaRenderer, "cast-1");
+        Assert.Equal("正在放", snapshot?.Title);
+        Assert.False(snapshot!.Whole);
+    }
+
     [Fact]
     public async Task MissingTvPositionKeepsLocalClock()
     {
@@ -224,6 +279,47 @@ public sealed class SettingsSafetyTests
         Assert.True(speaker.IsPlaying);
         Assert.Equal("song", speaker.CurrentTrackTitle);
         Assert.Equal(27, speaker.Volume);
+    }
+
+    [Fact]
+    public async Task SpeakerOutOfAccountIsNeitherOnlineNorConnectedAndCanBeDeleted()
+    {
+        using var api = new LocalApi(path => path == "/api/devices/new" ? (409, """{"error":"in_account","message":"还在账号里"}""") : (200, path == "/api/devices"
+            ? """{"devices":[{"device_id":"old","presence":"online","mode":"takeover","in_account":false}]}""" : "{}"));
+        var speaker = Assert.Single(await api.Client.GetSpeakersAsync());
+        Assert.False(speaker.InAccount);
+        Assert.Equal(("offline", "off"), (speaker.Presence, speaker.Mode));
+        Assert.DoesNotContain(api.Requests, r => r.Path == "/api/devices/old/control");
+
+        Assert.True((await api.Client.DeleteSpeakerAsync("old")).Ok);
+        Assert.Contains(api.Requests, r => r is { Method: "DELETE", Path: "/api/devices/old" });
+        var refused = await api.Client.DeleteSpeakerAsync("new");
+        Assert.False(refused.Ok);
+        Assert.Contains("还在账号里", refused.Message);
+    }
+
+    [Theory]
+    [InlineData("""{"sync":{"outcome":"ok","count":1},"devices":[]}""", true, "已从小米账号同步")]
+    [InlineData("""{"devices":[]}""", true, "已从小米账号同步")]
+    [InlineData("""{"sync":{"outcome":"empty"}}""", false, "没有小爱音箱")]
+    [InlineData("""{"sync":{"outcome":"relink_required"}}""", false, "登录已失效")]
+    [InlineData("""{"sync":{"outcome":"error","error_kind":"network"}}""", false, "连不上小米")]
+    [InlineData("""{"sync":{"outcome":"error"}}""", false, "获取音箱列表失败")]
+    public async Task SpeakerSyncReportsWhatXiaomiAnswered(string json, bool ok, string message)
+    {
+        using var api = new LocalApi(_ => (200, json));
+        var result = await api.Client.SyncSpeakersFromXiaomiAsync();
+        Assert.Equal(ok, result.Ok);
+        Assert.Contains(message, result.Message);
+    }
+
+    [Fact]
+    public async Task LastSpeakerOfAnEmptyAccountCanBeDeleted()
+    {
+        using var api = new LocalApi(path => (200, path == "/api/devices"
+            ? """{"devices":[{"device_id":"last","in_account":true,"deletable":true},{"device_id":"kept","in_account":true},{"device_id":"gone","in_account":false}]}""" : "{}"));
+        var speakers = await api.Client.GetSpeakersAsync();
+        Assert.Equal(new[] { "last", "gone" }, speakers.Where(s => s.Deletable).Select(s => s.DeviceId));
     }
 
     [Theory]

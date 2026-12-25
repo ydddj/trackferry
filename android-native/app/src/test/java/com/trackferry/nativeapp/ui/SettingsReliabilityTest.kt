@@ -63,6 +63,21 @@ class SettingsReliabilityTest {
     }
 
     @Test
+    fun speakerSyncReportsWhatXiaomiAnswered() {
+        fun of(sync: String) = syncResultOf(JSONObject("""{"sync":$sync,"devices":[]}"""), 2)
+        assertTrue(of("""{"outcome":"ok","count":2}""").first)
+        assertTrue("旧服务端没有结果时按成功算", syncResultOf(JSONObject("""{"devices":[]}"""), 2).first)
+        val failed = listOf(
+            of("""{"outcome":"empty"}"""),
+            of("""{"outcome":"relink_required","error_kind":"auth"}"""),
+            of("""{"outcome":"error","error_kind":"network"}"""),
+            of("""{"outcome":"error"}"""),
+        )
+        assertTrue(failed.none { it.first })
+        assertEquals("每种原因说法不同", failed.size, failed.map { it.second }.toSet().size)
+    }
+
+    @Test
     fun aiHistoryPaginationUsesPageAndPages() {
         assertTrue(hasMoreAiHistory(JSONObject("""{"page":1,"pages":3,"items":[]}""")))
         assertFalse(hasMoreAiHistory(JSONObject("""{"page":3,"pages":3,"items":[]}""")))
@@ -233,6 +248,17 @@ class SettingsReliabilityTest {
         val memberNoAlarm = visibleMoreRows(canSettings = false, canManageAnyAlarm = false).mapNotNull { it.page }
         assertEquals(listOf(MoreSubPage.Say, MoreSubPage.Settings), memberNoAlarm)
         assertFalse(canAccessMoreSubPage(MoreSubPage.Speakers, canSettings = false, canManageAnyAlarm = false))
+    }
+
+    @Test
+    fun speakerOutOfAccountIsNeitherOnlineNorConnected() {
+        // 旧服务端仍会带着原来的在线和接管
+        val gone = speaker("old", mode = "takeover", inAccount = false).asShown()
+        assertFalse(gone.isOnline)
+        assertEquals("off", gone.mode)
+        assertEquals("paused", gone.watchState)
+        val present = speaker("new", mode = "takeover", inAccount = true)
+        assertEquals(present, present.asShown())
     }
 
     @Test

@@ -40,6 +40,7 @@ import (
 	"trackferry/internal/observe"
 	"trackferry/internal/online"
 	"trackferry/internal/routing"
+	"trackferry/internal/sessions"
 	"trackferry/internal/space"
 	"trackferry/internal/store"
 	"trackferry/internal/stream"
@@ -109,8 +110,9 @@ type Options struct {
 	SetupLog     func(code string) // prints the setup code where the owner finds it
 	Web          http.Handler      // embedded UI; nil serves nothing at /
 	Log          *slog.Logger
-	LogRing      *logx.Ring     // 网页实时日志与脱敏诊断报告数据源；nil 时返回空
-	Alarms       *alarm.Service // 服务端音乐闹钟；nil 时不启用
+	LogRing      *logx.Ring        // 网页实时日志与脱敏诊断报告数据源；nil 时返回空
+	Alarms       *alarm.Service    // 服务端音乐闹钟；nil 时不启用
+	Sessions     *sessions.Service // 播放会话；nil 时不启用
 }
 
 // Server serves the HTTP API.
@@ -364,6 +366,7 @@ func (s *Server) Handler() http.Handler {
 	member("GET /api/devices", s.devices)
 	admin("POST /api/devices/sync", s.devicesSync)
 	admin("PATCH /api/devices/{id}", s.deviceUpdate)
+	admin("DELETE /api/devices/{id}", s.deviceDelete)
 	if s.Live != nil {
 		member("GET /api/live", s.liveEvents)
 	}
@@ -452,6 +455,15 @@ func (s *Server) Handler() http.Handler {
 		admin("PUT /api/lists/{id}/managers", s.listManagersSet)
 	}
 	admin("PUT /api/library/cast", s.castUpdate)
+	if s.Library != nil {
+		member("GET /api/mv", s.mvList)
+		member("GET /api/mv/{track}", s.mvOf)
+		member("GET /api/mv/{track}/stream", s.mvStream)
+		admin("PUT /api/mv/{track}", s.mvSave)
+		admin("GET /api/mv/pool", s.mvPool)
+		admin("GET /api/mv/folders", s.mvFolders)
+		admin("PUT /api/mv/folders", s.mvFoldersSave)
+	}
 	if s.Library != nil && s.Router != nil {
 		member("GET /api/library", s.libraryStatus)
 		admin("PUT /api/library/sources", s.librarySources)
@@ -1205,9 +1217,91 @@ func (s *Server) deviceUpdate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.deviceView(d))
 }
 
+// deviceDelete removes a speaker that is no longer in the account, on the user's word only: Xiaomi's
+// list now and then leaves a speaker out, so being absent is no reason. Until it is certain that it
+// goes, nothing is touched.
+func (s *Server) deviceDelete(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	fail := func(err error) {
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			writeError(w, http.StatusNotFound, "no_device", "没有这台音箱")
+		case errors.Is(err, store.ErrInAccount):
+			writeError(w, http.StatusConflict, "in_account", "这台音箱还在小米账号里，不能删除。不想用可以设为「不接入」")
+		default:
+			writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		}
+	}
+	d, err := s.Store.Device(r.Context(), id)
+	if err == nil && !s.deletable(d) {
+		err = store.ErrInAccount
+	}
+	if err != nil {
+		fail(err)
+		return
+	}
+	// Asked again right before: if it was only left out, it is back with this and stays.
+	// Within what the apps wait for an answer (Windows: 18 s).
+	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+	info := s.Xiaomi.Sync(ctx)
+	cancel()
+	var emptyAt time.Time
+	switch info.Outcome {
+	case xiaomi.SyncOK:
+	case xiaomi.SyncEmpty:
+		emptyAt = info.At
+	case xiaomi.SyncRelinkRequired:
+		// Nobody can be asked, now or later: the last list Xiaomi gave stands.
+		if !d.InAccount {
+			break
+		}
+		writeError(w, http.StatusConflict, "not_checked", "没有删除：要先向小米核对这台音箱是否还在账号里，但小米账号没有登录或登录已失效。重新登录后再删")
+		return
+	default:
+		writeError(w, http.StatusBadGateway, "not_checked", "没有删除：要先向小米核对这台音箱是否还在账号里，但这次没读到音箱列表。稍后再试")
+		return
+	}
+	var also func() error
+	if s.AI != nil {
+		also = func() error { return s.AI.Forget(id) } // a file of its own
+	}
+	if err := s.Store.DeleteDevice(r.Context(), id, emptyAt, time.Now(), also); err != nil {
+		fail(err)
+		return
+	}
+	// It is gone: what still runs on it ends too, even if the asker does not wait for that.
+	ctx, cancel = context.WithTimeout(context.WithoutCancel(r.Context()), 4*time.Second)
+	defer cancel()
+	if s.Alarms != nil {
+		s.Alarms.Forget(ctx, id, "")
+	}
+	if s.Dispatcher != nil {
+		s.Dispatcher.Halt(id)
+		s.Dispatcher.Forget(id)
+	}
+	if s.Engine != nil {
+		s.Engine.Yield(ctx, id)
+	}
+	s.Live.Forget(id)
+	s.Log.Info("音箱　删除了不在账号里的音箱", "音箱", firstNonEmpty(d.Alias, d.Name))
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// deletable reports whether a speaker may be deleted: it left the account, or Xiaomi's last answer
+// was a list without any speaker. That one is not taken as every speaker having left, as it also
+// comes from the wrong account being linked, but whoever unlinked the last one can say so.
+func (s *Server) deletable(d store.Device) bool {
+	if !d.InAccount {
+		return true
+	}
+	st := s.Xiaomi.Status()
+	return st.Linked && st.LastSync != nil && st.LastSync.Outcome == xiaomi.SyncEmpty
+}
+
 type deviceView struct {
 	store.Device
 	TakeoverAllowed bool `json:"takeover_allowed"`
+	Deletable       bool `json:"deletable"`
 	CanWake         bool `json:"can_wake"`
 	CanHush         bool `json:"can_hush"`
 	// CanMP3 is whether ffmpeg is there for the lossless-to-MP3 switch; ServerMP3 whether a
@@ -1219,7 +1313,12 @@ type deviceView struct {
 	Notes         []xiaomi.Note `json:"notes"`
 }
 
+// deviceView is a speaker as clients see it. One that left the account keeps its settings in the
+// database, but is offline and not connected to everyone, clients that do not look at in_account too.
 func (s *Server) deviceView(d store.Device) deviceView {
+	if !d.InAccount {
+		d.Presence, d.Mode = "offline", store.ModeOff
+	}
 	d.Hush = firstNonEmpty(takeover.HushStyle(d.Hush, d.Hardware, d.MiotDID), takeover.HushChosenNormal)
 	notes := xiaomi.Notes(d.Hardware)
 	if notes == nil {
@@ -1227,7 +1326,7 @@ func (s *Server) deviceView(d store.Device) deviceView {
 	}
 	d.MP3 = xiaomi.WantsMP3(d.Hardware, d.MP3, d.MP3Off) // what is done, chosen or not
 	hasBoth := s.Stream != nil && s.Stream.HasBothBases()
-	return deviceView{d, s.takeoverAllowed(d), xiaomi.CanWake(d.Hardware, d.MiotDID), xiaomi.CanHush(d.Hardware, d.MiotDID), s.Stream != nil && s.Stream.FFmpeg(), s.serverMP3(), xiaomi.UsesMusicAPI(d.Hardware), hasBoth, notes}
+	return deviceView{d, s.takeoverAllowed(d), s.deletable(d), xiaomi.CanWake(d.Hardware, d.MiotDID), xiaomi.CanHush(d.Hardware, d.MiotDID), s.Stream != nil && s.Stream.FFmpeg(), s.serverMP3(), xiaomi.UsesMusicAPI(d.Hardware), hasBoth, notes}
 }
 
 func (s *Server) deviceRoutePin(w http.ResponseWriter, r *http.Request, raw string) {

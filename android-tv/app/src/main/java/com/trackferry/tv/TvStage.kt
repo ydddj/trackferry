@@ -20,7 +20,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -47,53 +46,36 @@ internal enum class TvGlyph {
     Back, Play, Pause, Previous, Next, Shuffle, Repeat, RepeatOne, Order, Volume,
     Queue, Favorite, Home, Discover, Search, Profile, Add, Lyrics, Lock, Settings,
     About, Close, Talk, Speaker, Screen, Download,
-    Folder, FolderTree, Chart, Library, Globe, Filter, Sort, SaveList, ChevronLeft, ChevronRight, ChevronUp, More,
+    Folder, FolderTree, Chart, Library, Globe, Filter, Sort, SaveList, ChevronLeft, ChevronRight, ChevronUp, More, Film, Back10, Ahead10, Swap,
 }
 
+/** 只有图标的按钮。[main] 是播放键：和网页一样没有底，靠图标大一圈；记号同 [lightMark]。 */
 @Composable
-internal fun GlyphButton(label: String, glyph: TvGlyph, modifier: Modifier = Modifier, size: Dp = 38.dp,
-                         glass: Boolean = false, primary: Boolean = false, immersive: Boolean = false,
-                         selected: Boolean = false, enabled: Boolean = true, onClick: () -> Unit) {
+internal fun GlyphButton(label: String, glyph: TvGlyph, modifier: Modifier = Modifier, size: Dp = 38.dp, main: Boolean = false,
+                         selected: Boolean = false, enabled: Boolean = true, icon: Dp = if (main) size * .62f else if (size >= 44.dp) 23.dp else 18.dp, onClick: () -> Unit) {
     var focused by remember { mutableStateOf(false) }
-    val scale = rememberFocusScale(focused, if (immersive) 1.08f else 1.06f)
-    val style = when {
-        focused && immersive -> GlassStyle.Halo
-        focused -> GlassStyle.Bright
-        primary -> GlassStyle.Primary
-        glass -> GlassStyle.Pill
-        else -> null
-    }
     Surface(
         onClick = onClick,
         enabled = enabled,
         modifier = modifier
             .tapToClick(enabled = enabled, onClick = onClick)
-            .scaleBy(scale)
             .requiredSize(size)
             .onFocusChanged { focused = it.isFocused }
             .semantics { contentDescription = label }
-            .then(if (style != null) Modifier.glass(CircleShape, style) else Modifier),
+            .lightMark(focused, enabled = enabled, inset = size * .2f),
         shape = ClickableSurfaceDefaults.shape(CircleShape),
         colors = clearSurfaceColors(),
         border = clearSurfaceBorder(),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1f, pressedScale = .95f),
     ) {
-        Box(Modifier.fillMaxSize().clip(CircleShape), contentAlignment = Alignment.Center) {
-            val iconSide = when {
-                primary -> (size * 0.44f).coerceIn(19.dp, 26.dp)
-                glass -> (size * 0.42f).coerceIn(17.dp, 24.dp)
-                size >= 44.dp -> 21.dp
-                else -> 17.dp
-            }
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             val tint = when {
-                !enabled -> if (focused && !immersive) GlassDarkInk.copy(alpha = .5f) else Ink.copy(alpha = .26f)
-                focused && immersive -> Ink
-                focused -> GlassDarkInk
+                !enabled -> Ink.copy(alpha = if (focused) .5f else .26f)
                 selected -> Accent
-                immersive && !glass && !primary -> Ink.copy(alpha = .66f)
-                else -> Ink
+                focused || main -> Ink
+                else -> Ink.copy(alpha = .72f)
             }
-            StageIcon(glyph, Modifier.size(iconSide), tint)
+            StageIcon(glyph, Modifier.size(icon), tint)
         }
     }
 }
@@ -430,6 +412,30 @@ internal fun StageIcon(glyph: TvGlyph, modifier: Modifier = Modifier, color: Col
                 circle(18.5f, 12f, 1.55f, fill = true)
             }
 
+            TvGlyph.Film -> {
+                roundRect(3.4f, 5.4f, 17.2f, 13.2f, 2.6f)
+                path(10.2f, 9.2f, 14.8f, 12f, 10.2f, 14.8f, close = true)
+            }
+
+            TvGlyph.Back10, TvGlyph.Ahead10 -> {
+                // 绕一圈的箭头，中间写着 10；往前跳的是往后跳的镜像
+                val ahead = glyph == TvGlyph.Ahead10
+                fun x(v: Float) = if (ahead) 24f - v else v
+                drawArc(color, if (ahead) 0f else 180f, if (ahead) 317f else -317f, false, Offset(3f * u, 3f * u), Size(18f * u, 18f * u), style = thinStroke)
+                path(x(5.42f), 5.86f, x(3f), 8f, s = thinStroke)
+                path(x(3f), 3.2f, x(3f), 8f, x(7.8f), 8f, s = thinStroke)
+                val digit = Stroke(1.35f * u, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                path(8.4f, 10.4f, 9.7f, 9.5f, 9.7f, 14.7f, s = digit)
+                roundRect(11.9f, 9.5f, 3.6f, 5.2f, 1.8f, s = digit)
+            }
+
+            TvGlyph.Swap -> {
+                line(4f, 8f, 19.5f, 8f)
+                path(16.2f, 4.7f, 19.7f, 8f, 16.2f, 11.3f)
+                line(20f, 16f, 4.5f, 16f)
+                path(7.8f, 12.7f, 4.3f, 16f, 7.8f, 19.3f)
+            }
+
             TvGlyph.Talk -> {
                 drawPath(Path().apply {
                     moveTo(5.8f * u, 5f * u)
@@ -487,60 +493,28 @@ internal fun RowActionIcon(
     onClick: () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
-    val shape = RoundedCornerShape(9.dp)
-    val fg = if (focused) GlassDarkInk else tint
+    val fg = if (focused) Ink else tint
     Surface(
         onClick = onClick,
         modifier = modifier
             .tapToClick(onClick = onClick)
             .onFocusChanged { focused = it.isFocused }
             .semantics { contentDescription = label }
-            .then(if (focused) Modifier.glass(shape, GlassStyle.Bright) else Modifier.glass(shape, GlassStyle.Subtle)),
-        shape = ClickableSurfaceDefaults.shape(shape),
+            .lightMark(focused, inset = 8.dp),
+        shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(9.dp)),
         colors = clearSurfaceColors(content = fg, focusedContent = fg),
         border = clearSurfaceBorder(),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1f, pressedScale = .96f),
     ) {
         Row(
-            Modifier
-                .height(38.dp)
-                .widthIn(min = 36.dp)
-                .padding(horizontal = if (text.isEmpty()) 9.dp else 10.dp),
+            Modifier.height(38.dp).widthIn(min = 38.dp).padding(horizontal = 10.dp),
             horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            StageIcon(glyph, Modifier.size(16.dp), fg)
-            if (text.isNotEmpty()) {
-                Text(
-                    text,
-                    color = if (focused) GlassDarkInk else Ink.copy(alpha = 0.80f),
-                    fontSize = 12.sp,
-                    maxLines = 1,
-                    softWrap = false,
-                )
-            }
+            StageIcon(glyph, Modifier.size(17.dp), fg)
+            if (text.isNotEmpty()) Text(text, color = Ink.copy(alpha = if (focused) 1f else .8f), fontSize = 12.sp, maxLines = 1, softWrap = false)
         }
     }
-}
-
-@Composable
-internal fun StageTile(modifier: Modifier, enabled: Boolean = true, quiet: Boolean = false, onLongClick: (() -> Unit)? = null, onClick: () -> Unit, content: @Composable () -> Unit) {
-    var focused by remember { mutableStateOf(false) }
-    val shape = RoundedCornerShape(10.dp)
-    Surface(
-        onClick = onClick,
-        onLongClick = onLongClick,
-        enabled = enabled,
-        modifier = modifier
-            .tapToClick(enabled = enabled, onLongClick = onLongClick, onClick = onClick)
-            .onMenuKey(onLongClick)
-            .onFocusChanged { focused = it.isFocused }
-            .listRowFocus(focused, shape, showDivider = !quiet),
-        shape = ClickableSurfaceDefaults.shape(shape),
-        colors = clearSurfaceColors(),
-        border = clearSurfaceBorder(),
-        scale = ClickableSurfaceDefaults.scale(focusedScale = 1f, pressedScale = 1f),
-    ) { content() }
 }
 
 private fun heartPath(x: Float, y: Float, width: Float, height: Float) = Path().apply {

@@ -133,6 +133,12 @@ type Library struct {
 		revision uint64
 		blocked  map[int]bool
 	}
+	round struct {
+		mu             sync.Mutex // 只串行算这一轮，不占曲库锁
+		born           int64
+		revision, seed uint64
+		ids            []int64
+	}
 	loaded  bool // idx is what the database holds
 	running bool
 	seen    int
@@ -145,6 +151,8 @@ type Library struct {
 	empty   time.Time          // the folder read empty from then on, tracks still indexed
 	forget  bool               // the next scan drops the tracks of an empty folder at once
 
+	mvs mvState // which songs have videos, see video.go
+
 	thumbs      string // where small covers are kept
 	thumbsGrew  func()
 	thumbWrites atomic.Int64
@@ -152,7 +160,8 @@ type Library struct {
 
 // New returns a Library over dir. Call Run to load the index and keep it fresh.
 func New(dir string, st *store.Store, log *slog.Logger) *Library {
-	return &Library{dir: dir, st: st, log: log, idx: newIndex(nil), trigger: make(chan struct{}, 1), retimed: make(chan struct{}, 1)}
+	return &Library{dir: dir, st: st, log: log, idx: newIndex(nil), trigger: make(chan struct{}, 1), retimed: make(chan struct{}, 1),
+		mvs: mvState{wake: make(chan struct{}, 1)}}
 }
 
 // Dir 返回当前生效的音乐文件夹路径。
@@ -339,6 +348,7 @@ func (l *Library) ChangeMusicDir(ctx context.Context, override, dir string, move
 		}
 		l.randomCache.index = nil
 		l.idx, l.empty, l.forget, l.last, l.seen = next, time.Time{}, false, nil, 0
+		l.mvs.scope.Add(1)
 		l.reachFavorites()
 	}
 	l.dir, l.loaded = dir, false
@@ -414,10 +424,7 @@ func (l *Library) prepareIndex(ctx context.Context, rows []store.TrackRow, versi
 		_, on := rank[k]
 		return k != "" && !on
 	})
-	extras := map[string]string{}
-	for _, f := range l.ExtraFolders() {
-		extras[f.Name] = f.scope()
-	}
+	extras := extraScopes(l.ExtraFolders())
 	scope, err := l.listRoot(ctx, dir)
 	if err != nil {
 		return nil, err
@@ -528,6 +535,17 @@ func (l *Library) Run(ctx context.Context) {
 	if err := l.Load(ctx); err != nil {
 		l.log.Warn("曲库　索引读不出来", "原因", err)
 	}
+	l.mvs.mu.Lock()
+	l.mvs.runner = true
+	l.mvs.mu.Unlock()
+	defer func() {
+		l.mvs.mu.Lock()
+		l.mvs.runner = false
+		l.mvs.scanDone = l.mvs.scanSeq
+		l.mvs.headsDone = l.mvs.headsSeq
+		l.mvs.mu.Unlock()
+	}()
+	go l.runVideoHeads(ctx)
 	failed := 0
 	for {
 		sctx, cancel := context.WithCancel(ctx)
@@ -572,6 +590,18 @@ func (l *Library) guarded(ctx context.Context) (err error) {
 	return l.Scan(ctx)
 }
 
+func (l *Library) queueScan() {
+	l.mvs.mu.Lock()
+	if l.mvs.runner {
+		l.mvs.scanSeq++
+	}
+	l.mvs.mu.Unlock()
+	select {
+	case l.trigger <- struct{}{}:
+	default:
+	}
+}
+
 // Rescan asks Run to scan now. It reports false when a scan is already running.
 func (l *Library) Rescan() bool {
 	l.mu.RLock()
@@ -580,10 +610,7 @@ func (l *Library) Rescan() bool {
 	if running {
 		return false
 	}
-	select {
-	case l.trigger <- struct{}{}:
-	default:
-	}
+	l.queueScan()
 	return true
 }
 
@@ -592,14 +619,12 @@ func (l *Library) Restart() {
 	l.mu.Lock()
 	cancel := l.cancel
 	l.loaded = false // the next scan reads the index again under the new switches
+	l.mvs.scope.Add(1)
 	l.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
-	select {
-	case l.trigger <- struct{}{}:
-	default:
-	}
+	l.queueScan()
 }
 
 // Status reports counts and the last or running scan.
@@ -634,10 +659,34 @@ func every[T any](s []T, f func(T) bool) bool {
 
 const batch = 200
 
-// Scan walks the music directory once. Unchanged files (same size and time) are not reopened.
-func (l *Library) Scan(ctx context.Context) (err error) {
+// Scan reads the library, then the MV folders, which never hold up or fail the songs.
+func (l *Library) Scan(ctx context.Context) error {
 	l.scanMu.Lock()
 	defer l.scanMu.Unlock()
+	l.mvs.mu.Lock()
+	seq := l.mvs.scanSeq
+	l.mvs.scanning = true
+	l.mvs.mu.Unlock()
+	defer func() {
+		l.mvs.mu.Lock()
+		l.mvs.scanning = false
+		if ctx.Err() == nil && seq > l.mvs.scanDone {
+			l.mvs.scanDone = seq
+		}
+		l.mvs.mu.Unlock()
+	}()
+	err := l.scan(ctx)
+	if ctx.Err() == nil {
+		if verr := l.scanMVFolders(ctx); verr != nil && ctx.Err() == nil {
+			l.log.Warn("MV　文件夹没有读完，下次再读", "原因", verr)
+		}
+	}
+	l.videosChanged()
+	return err
+}
+
+// scan walks the music directory once. Unchanged files (same size and time) are not reopened.
+func (l *Library) scan(ctx context.Context) (err error) {
 	started := time.Now()
 	id, err := l.st.StartScan(ctx, started)
 	if err != nil {
@@ -774,43 +823,18 @@ func (l *Library) Scan(ctx context.Context) (err error) {
 	}
 	format, _ := l.st.Setting(ctx, settingFilesFormat)
 	reread := format != filesFormat
-	roots := []string{}
-	var clash []string // made in the music folder after an extra folder took the name
-	loose := false
-	for _, e := range entries {
-		if skip(e.Name()) {
-			continue
-		}
-		isDir := e.IsDir()
-		isRegular := e.Type().IsRegular()
-		// 兼容符号链接及 FUSE/CD2 挂载中 d_type 未知的目录与音频文件。
-		if !isDir && !isRegular {
-			if fi, serr := os.Stat(filepath.Join(dir, e.Name())); serr == nil {
-				isDir = fi.IsDir()
-				isRegular = fi.Mode().IsRegular()
-			}
-		}
-		if isDir {
-			if slices.ContainsFunc(extras, func(f ExtraFolder) bool { return f.Name == e.Name() }) {
-				clash = append(clash, e.Name())
-				continue
-			}
-			roots = append(roots, e.Name())
-		} else if isRegular && isScannableExt(strings.ToLower(filepath.Ext(e.Name()))) {
-			loose = true
-		}
+	videos, err := l.newVideoScan(ctx)
+	if err != nil {
+		return err
 	}
-	sort.Strings(roots)
-	if loose {
-		roots = append([]string{""}, roots...)
-	}
+	roots, clash := topFolders(dir, entries, extras)
 	l.mu.RLock()
 	forget := l.forget
 	l.mu.RUnlock()
 	held := map[string]bool{}
 	for _, f := range extras {
 		roots = append(roots, f.Name)
-		if held[f.Name], err = l.keepEmptyExtra(ctx, f, known, forget, started); err != nil {
+		if held[f.Name], err = l.keepEmptyExtra(ctx, f, holdsFolder(known, f.Name) || videos.holds(f.Name), forget, started); err != nil {
 			return err
 		}
 	}
@@ -838,7 +862,7 @@ func (l *Library) Scan(ctx context.Context) (err error) {
 			l.mu.Unlock()
 			continue
 		}
-		if err := l.scanRoot(ctx, id, rep, &rep.Roots[i], known, knownPL, reread); err != nil {
+		if err := l.scanRoot(ctx, id, rep, &rep.Roots[i], known, knownPL, videos, reread); err != nil {
 			return err
 		}
 	}
@@ -852,13 +876,16 @@ func (l *Library) Scan(ctx context.Context) (err error) {
 			if err := l.st.DropUnseenFolderPlaylists(ctx, id, rr.Name); err != nil {
 				return err
 			}
+			if err := videos.dropUnseen(ctx, rr.Name); err != nil {
+				return err
+			}
 			l.mu.Lock()
 			rep.Removed += int64(n)
 			l.mu.Unlock()
 		}
 	}
 	if mainErr == nil {
-		if err := l.dropGone(ctx, rep, roots, len(entries) == 0, known, started); err != nil {
+		if err := l.dropGone(ctx, rep, roots, len(entries) == 0, known, videos, started); err != nil {
 			return err
 		}
 	}
@@ -878,17 +905,52 @@ func (l *Library) Scan(ctx context.Context) (err error) {
 	return l.Load(ctx)
 }
 
+// topFolders lists the roots of the music folder: its folders, "" for what lies loose in it. clash
+// are those made after an extra folder took the name.
+func topFolders(dir string, entries []fs.DirEntry, extras []ExtraFolder) (roots, clash []string) {
+	roots = []string{}
+	loose := false
+	for _, e := range entries {
+		if skip(e.Name()) {
+			continue
+		}
+		isDir := e.IsDir()
+		isRegular := e.Type().IsRegular()
+		// 兼容符号链接及 FUSE/CD2 挂载中 d_type 未知的目录与音频文件。
+		if !isDir && !isRegular {
+			if fi, serr := os.Stat(filepath.Join(dir, e.Name())); serr == nil {
+				isDir = fi.IsDir()
+				isRegular = fi.Mode().IsRegular()
+			}
+		}
+		if isDir {
+			if slices.ContainsFunc(extras, func(f ExtraFolder) bool { return f.Name == e.Name() }) {
+				clash = append(clash, e.Name())
+				continue
+			}
+			roots = append(roots, e.Name())
+		} else if ext := strings.ToLower(filepath.Ext(e.Name())); isRegular && (isScannableExt(ext) || videoExts[ext] != "") {
+			loose = true
+		}
+	}
+	sort.Strings(roots)
+	if loose {
+		roots = append([]string{""}, roots...)
+	}
+	return roots, clash
+}
+
 // dropGone drops the tracks of folders no longer there. A folder read empty while tracks are
 // indexed may be a share that dropped: its tracks stay until it has read empty for EmptyGrace,
 // or until ForgetEmpty asks.
-func (l *Library) dropGone(ctx context.Context, rep *Report, roots []string, empty bool, known map[string]store.TrackRow, now time.Time) error {
+func (l *Library) dropGone(ctx context.Context, rep *Report, roots []string, empty bool, known map[string]store.TrackRow, videos *videoScan, now time.Time) error {
 	n := 0 // songs of the music folder itself
 	for p, t := range known {
 		if t.GUID == "" && !l.inExtra(p) {
 			n++
 		}
 	}
-	indexed := n > 0
+	indexed := n > 0 || videos.inMusicFolder(l)
 	l.mu.Lock()
 	forget := l.forget
 	l.forget = false
@@ -962,7 +1024,7 @@ func skip(name string) bool {
 	return strings.HasPrefix(name, ".") || strings.HasPrefix(name, "@") || strings.HasPrefix(name, "#")
 }
 
-func (l *Library) scanRoot(ctx context.Context, id int64, rep *Report, rr *RootReport, known map[string]store.TrackRow, knownPL map[string]store.FolderPlaylistRow, reread bool) error {
+func (l *Library) scanRoot(ctx context.Context, id int64, rep *Report, rr *RootReport, known map[string]store.TrackRow, knownPL map[string]store.FolderPlaylistRow, videos *videoScan, reread bool) error {
 	dir := l.Dir()
 	covers := &folderCovers{file: l.File, known: map[string]string{}}
 	fsCache := &remoteFSCache{}
@@ -1049,6 +1111,10 @@ func (l *Library) scanRoot(ctx context.Context, id int64, rep *Report, rr *RootR
 			fi = statInfo
 		}
 		if format == "" && !m3uFile {
+			if videoExts[ext] != "" {
+				videos.see(rr.Name, rel, d, fi)
+				return nil
+			}
 			if why := localSkipReason(ext); why != "" {
 				l.mu.Lock()
 				rep.Skipped++
@@ -1296,6 +1362,9 @@ func (l *Library) scanRoot(ctx context.Context, id int64, rep *Report, rr *RootR
 	if err := flush(); err != nil {
 		return err
 	}
+	if err := videos.save(ctx); err != nil {
+		return err
+	}
 	l.mu.Lock()
 	rr.done = true
 	l.mu.Unlock()
@@ -1332,7 +1401,7 @@ type namedDirEntry struct {
 func (n namedDirEntry) Name() string { return n.name }
 
 // walkDirFollowSymlinks 遍历目录并跟随指向真实目录的符号链接（兼容 CD2/rclone 挂载软链），内置 realpath 防循环。
-func walkDirFollowSymlinks(root, skipReal string, fn fs.WalkDirFunc) error {
+func walkDirFollowSymlinks(root, skipReal string, fn fs.WalkDirFunc, exclude ...string) error {
 	visited := map[string]bool{}
 	if skipReal != "" {
 		visited[skipReal] = true
@@ -1340,11 +1409,8 @@ func walkDirFollowSymlinks(root, skipReal string, fn fs.WalkDirFunc) error {
 	var walk func(p string, d fs.DirEntry) error
 	walk = func(p string, d fs.DirEntry) error {
 		if d.IsDir() {
-			real, err := filepath.EvalSymlinks(p)
-			if err != nil {
-				real = filepath.Clean(p)
-			}
-			if visited[real] {
+			real := realDir(p)
+			if visited[real] || insideAny(real, exclude) {
 				return nil
 			}
 			visited[real] = true

@@ -69,7 +69,8 @@ func (s *Server) mountClientV1(mux *http.ServeMux) {
 	dev("PUT "+clientAPI+"/me/experience", s.experienceUpdate)
 	dev("POST "+clientAPI+"/network/ack", s.clientNetworkAck)
 	dev("POST "+clientAPI+"/logout", s.clientLogout)
-	appDownload := func(pattern string, h http.HandlerFunc) {
+	// 网页会话和原生端设备都能用
+	either := func(pattern string, h http.HandlerFunc) {
 		s.recordRoute(pattern, RouteMember)
 		device, web := s.clientAuth(h), s.requireRole(RouteMember, h)
 		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
@@ -80,9 +81,18 @@ func (s *Server) mountClientV1(mux *http.ServeMux) {
 			web.ServeHTTP(w, r)
 		})
 	}
-	appDownload("GET "+clientAPI+"/update", s.clientUpdateStatus)
-	appDownload("POST "+clientAPI+"/update/app", s.clientUpdatePrepare)
-	appDownload("GET "+clientAPI+"/update/app/file", s.clientUpdateFile)
+	either("GET "+clientAPI+"/update", s.clientUpdateStatus)
+	either("POST "+clientAPI+"/update/app", s.clientUpdatePrepare)
+	either("GET "+clientAPI+"/update/app/file", s.clientUpdateFile)
+	either("POST "+clientAPI+"/play-sessions", s.playSessionCreate)
+	either("GET "+clientAPI+"/play-sessions", s.playSessionList)
+	either("DELETE "+clientAPI+"/play-sessions", s.playSessionDelete)
+	either("DELETE "+clientAPI+"/play-sessions/{id}", s.playSessionDelete)
+	either("POST "+clientAPI+"/play-sessions/{id}/restore", s.playSessionRestore)
+	either("GET "+clientAPI+"/play-sessions/{id}/window", s.playSessionWindow)
+	either("GET "+clientAPI+"/play-sessions/{id}/find", s.playSessionFind)
+	either("GET "+clientAPI+"/play-sessions/{id}/order", s.playSessionOrder)
+	either("POST "+clientAPI+"/play-sessions/{id}/ops", s.playSessionOps)
 	dev("POST "+clientAPI+"/update/server/check", s.clientUpdateServerCheck)
 	dev("POST "+clientAPI+"/update/server/install", s.clientUpdateServerInstall)
 
@@ -97,6 +107,9 @@ func (s *Server) mountClientV1(mux *http.ServeMux) {
 	dev("GET "+clientAPI+"/stream/{ref}", s.clientStream(false))
 	dev("GET "+clientAPI+"/download/{ref}", s.clientStream(true))
 	dev("GET "+clientAPI+"/cover/{id...}", s.clientCover)
+	dev("GET "+clientAPI+"/mv", s.mvList)
+	dev("GET "+clientAPI+"/mv/{track}", s.mvOf)
+	dev("GET "+clientAPI+"/mv/{track}/stream", s.mvStream)
 
 	// 复用现有业务层：搜索、歌词、收藏、歌单与进度记忆、榜单、热评、输出设备与播放接力
 	dev("GET "+clientAPI+"/search", s.clientSearch)
@@ -163,19 +176,21 @@ func (s *Server) clientPing(w http.ResponseWriter, r *http.Request) {
 	}
 	foldersEnabled, foldersAvailable := s.foldersVisible(r)
 	capabilities := map[string]bool{
-		"library":   s.Library != nil,
-		"folders":   foldersEnabled && foldersAvailable,
-		"live":      s.Live != nil,
-		"stream":    s.Stream != nil,
-		"transcode": s.canMP3(),
-		"aac":       s.Stream != nil && s.Stream.AAC(),
-		"online":    s.Router != nil && s.Router.Online != nil,
-		"lists":     s.Lists != nil,
-		"comments":  s.Comments != nil,
-		"outputs":   s.Xiaomi != nil || s.Remote != nil || s.Cast != nil,
-		"users":     true,
-		"update":    s.Update != nil,
-		"announce":  s.Engine != nil && s.Stream != nil,
+		"library":       s.Library != nil,
+		"folders":       foldersEnabled && foldersAvailable,
+		"live":          s.Live != nil,
+		"stream":        s.Stream != nil,
+		"transcode":     s.canMP3(),
+		"aac":           s.Stream != nil && s.Stream.AAC(),
+		"online":        s.Router != nil && s.Router.Online != nil,
+		"lists":         s.Lists != nil,
+		"comments":      s.Comments != nil,
+		"outputs":       s.Xiaomi != nil || s.Remote != nil || s.Cast != nil,
+		"users":         true,
+		"update":        s.Update != nil,
+		"announce":      s.Engine != nil && s.Stream != nil,
+		"mv":            s.Library != nil,
+		"play_sessions": s.Sessions != nil && s.Library != nil,
 	}
 	multiUser := false
 	if s.Store != nil {

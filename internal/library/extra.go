@@ -67,9 +67,7 @@ func (l *Library) LoadExtraFolders(ctx context.Context) error {
 		}
 		use = append(use, f)
 	}
-	l.mu.Lock()
-	l.extras = use
-	l.mu.Unlock()
+	l.setExtraFolders(use)
 	return nil
 }
 
@@ -84,21 +82,24 @@ func (l *Library) ExtraFolders() []ExtraFolder {
 func (l *Library) ExtraStates() []ExtraState {
 	out := []ExtraState{}
 	for _, f := range l.ExtraFolders() {
-		s := ExtraState{ExtraFolder: f}
-		switch some, err := peek(f.Dir); {
-		case errors.Is(err, os.ErrNotExist):
-			s.Error = "missing"
-		case err != nil:
-			s.Error = "denied"
-		default:
-			s.Readable = true
-			if !some {
-				s.Error = "empty"
-			}
-		}
+		s := ExtraState{ExtraFolder: f, Error: folderTrouble(f.Dir)}
+		s.Readable = s.Error == "" || s.Error == "empty"
 		out = append(out, s)
 	}
 	return out
+}
+
+// folderTrouble says why a folder gives nothing: "missing", "denied", "empty"; "" when it is fine.
+func folderTrouble(dir string) string {
+	switch some, err := peek(dir); {
+	case errors.Is(err, os.ErrNotExist):
+		return "missing"
+	case err != nil:
+		return "denied"
+	case !some:
+		return "empty"
+	}
+	return ""
 }
 
 // ExtraDirs maps the name of each extra folder to where it is.
@@ -194,29 +195,48 @@ func overlap(a, b string) bool {
 	if a == "" || b == "" {
 		return false
 	}
-	a, b = realDir(a), realDir(b)
-	in := func(p, dir string) bool { return p == dir || strings.HasPrefix(p, strings.TrimSuffix(dir, "/")+"/") }
-	return in(a, b) || in(b, a)
+	return within(a, b) || within(b, a)
+}
+
+// within reports whether a folder is dir, or inside it.
+func within(p, dir string) bool {
+	return insideAny(realDir(p), []string{realDir(dir)})
+}
+
+// insideAny 只比较已经解析过链接的路径，遍历时不用反复解析每个根目录。
+func insideAny(p string, roots []string) bool {
+	return slices.ContainsFunc(roots, func(dir string) bool {
+		return p == dir || strings.HasPrefix(p, strings.TrimSuffix(dir, "/")+"/")
+	})
+}
+
+// readableDir checks a folder picked in the page: a full path, not of the system, readable.
+func readableDir(raw string) (string, error) {
+	dir, err := ValidateFolderDir(raw)
+	if err != nil {
+		return "", err
+	}
+	if dir == "" {
+		return "", ErrSourceRule("请填写要添加的文件夹。")
+	}
+	if _, err := ValidateFolderDir(realDir(dir)); err != nil { // a link must not lead to a system folder
+		return "", err
+	}
+	switch _, err := peek(dir); {
+	case errors.Is(err, os.ErrNotExist):
+		return "", ErrSourceRule("没有这个文件夹，请核对路径。")
+	case err != nil:
+		return "", ErrSourceRule("没有读取权限，请先给 TrackFerry 授权这个文件夹。")
+	}
+	return dir, nil
 }
 
 // AddFolder adds a folder to the library and starts a scan.
 func (l *Library) AddFolder(ctx context.Context, raw string) (ExtraFolder, error) {
 	var none ExtraFolder
-	dir, err := ValidateFolderDir(raw)
+	dir, err := readableDir(raw)
 	if err != nil {
 		return none, err
-	}
-	if dir == "" {
-		return none, ErrSourceRule("请填写要添加的文件夹。")
-	}
-	if _, err := ValidateFolderDir(realDir(dir)); err != nil { // a link must not lead to a system folder
-		return none, err
-	}
-	switch _, err := peek(dir); {
-	case errors.Is(err, os.ErrNotExist):
-		return none, ErrSourceRule("没有这个文件夹，请核对路径。")
-	case err != nil:
-		return none, ErrSourceRule("没有读取权限，请先给 TrackFerry 授权这个文件夹。")
 	}
 	unlock := l.pauseScan()
 	defer unlock()
@@ -246,10 +266,30 @@ func (l *Library) AddFolder(ctx context.Context, raw string) (ExtraFolder, error
 	if err := l.saveJSON(ctx, settingExtraFolders, extras); err != nil {
 		return none, err
 	}
-	l.mu.Lock()
-	l.extras = extras
-	l.mu.Unlock()
+	l.setExtraFolders(extras)
 	return add, nil
+}
+
+// 服务器曲库没有歌曲变化时，扫描不会重建索引。同步换掉文件夹映射，
+// 让刚加进来或换了显示名的文件夹立刻按自己的身份记录手选 MV。
+func (l *Library) setExtraFolders(extras []ExtraFolder) {
+	l.loadMu.Lock()
+	defer l.loadMu.Unlock()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.extras = extras
+	x := *l.idx
+	x.extraScopes = extraScopes(extras)
+	l.idx = &x
+	l.mvs.scope.Add(1)
+}
+
+func extraScopes(extras []ExtraFolder) map[string]string {
+	out := make(map[string]string, len(extras))
+	for _, f := range extras {
+		out[f.Name] = f.scope()
+	}
+	return out
 }
 
 // RemoveFolder takes a folder out of the library. Its files stay as they are.
@@ -265,9 +305,7 @@ func (l *Library) RemoveFolder(ctx context.Context, name string) error {
 	if err := l.saveJSON(ctx, settingExtraFolders, extras); err != nil {
 		return err
 	}
-	l.mu.Lock()
-	l.extras = extras
-	l.mu.Unlock()
+	l.setExtraFolders(extras)
 	if err := l.st.SetSetting(ctx, settingEmptySince+"."+name, ""); err != nil {
 		return err
 	}
@@ -276,6 +314,9 @@ func (l *Library) RemoveFolder(ctx context.Context, name string) error {
 		return err
 	}
 	if err := l.st.DropUnseenFolderPlaylists(ctx, -1, name); err != nil {
+		return err
+	}
+	if err := l.st.DropVideoRoot(ctx, name); err != nil {
 		return err
 	}
 	return l.Load(ctx)
@@ -354,7 +395,8 @@ func (l *Library) folderName(dir string, given map[string]string) string {
 
 // keepEmptyExtra reports whether the songs of an extra folder that reads empty must stay for
 // now: a share that dropped reads the same as a folder that was emptied (see EmptyGrace).
-func (l *Library) keepEmptyExtra(ctx context.Context, f ExtraFolder, known map[string]store.TrackRow, forget bool, now time.Time) (bool, error) {
+// indexed: songs or videos of it are known.
+func (l *Library) keepEmptyExtra(ctx context.Context, f ExtraFolder, indexed, forget bool, now time.Time) (bool, error) {
 	key := settingEmptySince + "." + f.Name
 	v, err := l.st.Setting(ctx, key)
 	if err != nil {
@@ -363,13 +405,6 @@ func (l *Library) keepEmptyExtra(ctx context.Context, f ExtraFolder, known map[s
 	some, perr := peek(f.Dir)
 	if perr != nil {
 		return false, nil // the scan says why, and drops nothing
-	}
-	indexed := false
-	for p, t := range known {
-		if t.GUID == "" && strings.HasPrefix(p, f.Name+"/") {
-			indexed = true
-			break
-		}
 	}
 	if some || !indexed || forget {
 		if v != "" {
@@ -386,6 +421,16 @@ func (l *Library) keepEmptyExtra(ctx context.Context, f ExtraFolder, known map[s
 		return true, nil
 	}
 	return false, l.st.SetSetting(ctx, key, "")
+}
+
+// holdsFolder reports whether songs of an extra folder are known.
+func holdsFolder(known map[string]store.TrackRow, name string) bool {
+	for p, t := range known {
+		if t.GUID == "" && strings.HasPrefix(p, name+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 // Browse lists the folders inside dir, for picking one in the page. Only folder names are
