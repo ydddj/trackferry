@@ -55,7 +55,7 @@ type Server interface {
 	Linked() bool   // an account is linked
 	Ready() bool    // linked and answering
 	// Rows reads one page of the server's songs (page counts from 1). total < 0: the server
-	// does not say how many it has; reading stops at the first short page.
+	// does not say how many it has; reading stops at the first empty page.
 	Rows(ctx context.Context, page, size int) (rows []Row, total int, err error)
 	// Open fetches a song as it is stored; rng is an HTTP Range value or "".
 	Open(ctx context.Context, guid, rng string) (*http.Response, error)
@@ -76,6 +76,7 @@ type Server interface {
 // with the name to show for it.
 type Row struct {
 	Track    store.TrackRow
+	GUID     string // raw server ID, kept even when Skip != "" so dedup does not double-count
 	FilePath string
 	Skip     string
 	Name     string
@@ -163,6 +164,20 @@ func (l *Library) RemoteLyrics(ctx context.Context, t store.TrackRow) (text stri
 	if s == nil {
 		return "", true, ErrNotRemote
 	}
+	if t.Cue != nil {
+		f, ok := s.(Feiniu)
+		if !ok {
+			return "", true, ErrNotRemote
+		}
+		reader, ok := f.FeiniuAPI.(interface {
+			CueLyrics(context.Context, string) (string, error)
+		})
+		if !ok {
+			return "", true, nil
+		}
+		text, err = reader.CueLyrics(ctx, t.GUID)
+		return text, true, err
+	}
 	text, err = s.Lyrics(ctx, t.GUID)
 	return text, true, err
 }
@@ -218,7 +233,9 @@ func (l *Library) AwaitImportedTrack(ctx context.Context, title, artist, savedRe
 				}
 			}
 		}
-		return l.Locate(title, artist)
+		// A pre-existing CUE with this title cannot be the new standalone file.
+		t, ok := l.Locate(title, artist)
+		return t, ok && t.Cue == nil
 	}
 
 	// ready 找到这首歌；各台服务器扫出来的若不是同一条曲目，per 记下每台各自那一条。
@@ -233,7 +250,7 @@ func (l *Library) AwaitImportedTrack(ctx context.Context, title, artist, savedRe
 			if !slices.Contains(wantServers, kind) {
 				continue
 			}
-			if _, has := l.CopyOn(t.ID, kind); has {
+			if copy, has := l.CopyOn(t.ID, kind); has && copy.Cue == nil {
 				per[kind] = t.ID
 				continue
 			}
@@ -307,7 +324,7 @@ func (l *Library) AwaitImportedTrack(ctx context.Context, title, artist, savedRe
 				continue
 			}
 			for _, r := range rows {
-				if r.Skip != "" || r.Track.Path == "" {
+				if r.Skip != "" || r.Track.Path == "" || r.Track.Cue != nil {
 					continue
 				}
 				if r.Track.FilePath == "" && r.FilePath != "" {

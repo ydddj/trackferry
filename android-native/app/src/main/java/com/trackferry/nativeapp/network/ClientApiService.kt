@@ -16,6 +16,7 @@ import com.trackferry.nativeapp.model.OutputKind
 import com.trackferry.nativeapp.model.OutputTarget
 import com.trackferry.nativeapp.model.PairingSession
 import com.trackferry.nativeapp.model.Playlist
+import com.trackferry.nativeapp.model.PlaylistSource
 import com.trackferry.nativeapp.model.SyncedPlaylistSummary
 import com.trackferry.nativeapp.model.Track
 import kotlinx.coroutines.Dispatchers
@@ -82,6 +83,9 @@ data class LyricsPayload(
     val lrc: String,
     val translation: String? = null,
     val offsetMs: Long = 0L,
+    val from: String = "",
+    val choice: String = "auto",
+    val origin: String = "",
 )
 
 data class PlaylistDetailPayload(
@@ -180,6 +184,9 @@ data class HandoffPayload(
     val drift: Boolean? = null,
 )
 
+/** 携带 HTTP 状态码的接口异常，供上层区分 404 等客户端错误与 5xx/断网重试场景。 */
+class HttpStatusException(val statusCode: Int, message: String) : IllegalStateException(message)
+
 data class CommentsPagePayload(
     val on: Boolean = true,
     val matched: String = "",
@@ -245,7 +252,20 @@ data class SpeakerHandoffSnapshot(
 )
 
 /** 有 MV 的歌，曲库编号。 */
-data class MvList(val etag: String, val tracks: Set<Long>)
+data class MvList(
+    val etag: String,
+    val tracks: Set<Long>,
+    val rev: String = "",
+    val anyVideo: Boolean = tracks.isNotEmpty(),
+    val adminSupported: Boolean? = null,
+)
+
+/** 按文件名搜索扫到的视频池结果（管理员）。 */
+data class MvPoolResult(
+    val items: List<MvItem>,
+    val total: Int,
+    val supported: Boolean = true,
+)
 
 /**
  * 对接主端口 18561 的 `/api/client/v1` 通用客户端通道：
@@ -456,7 +476,7 @@ class ClientApiService(
             baseClient.newCall(req).execute().use { resp ->
                 when {
                     resp.code == 304 -> null
-                    resp.code == 404 -> MvList("", emptySet())
+                    resp.code == 404 -> MvList("", emptySet(), rev = "0", anyVideo = false, adminSupported = false)
                     !resp.isSuccessful -> error("读取 MV 清单失败：HTTP ${resp.code}")
                     else -> parseMvListJson(resp.body?.string().orEmpty(), resp.header("ETag").orEmpty())
                 }
@@ -481,7 +501,48 @@ class ClientApiService(
                     else -> parseMvItemsJson(body)
                 }
             }
-        }
+        }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+    }
+
+    /** 按文件名找扫到的视频（管理员）。404 表示旧服务端没有管理接口。 */
+    suspend fun mvPool(baseUrl: String, token: String, query: String = ""): Result<MvPoolResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            val suffix = if (query.isBlank()) "" else "?q=${encodeQuery(query)}"
+            val req = authorizedBuilder("${baseUrl.trimEnd('/')}/api/client/v1/mv/pool$suffix", token).get().build()
+            val resp = try {
+                baseClient.newCall(req).execute()
+            } catch (_: java.io.IOException) {
+                error("连不上 TrackFerry，请检查网络后重试。")
+            }
+            resp.use {
+                val body = resp.body?.string().orEmpty()
+                when {
+                    resp.code == 404 -> MvPoolResult(emptyList(), 0, supported = false)
+                    !resp.isSuccessful -> error(extractErrorMessage(body, "读取视频列表失败：HTTP ${resp.code}"))
+                    else -> parseMvPoolJson(body)
+                }
+            }
+        }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+    }
+
+    /** 指定、取消或恢复一首歌的 MV（管理员）。[video] 为视频编号；0 表示不要 MV，null 表示恢复自动。 */
+    suspend fun setMv(baseUrl: String, token: String, track: Long, video: Long?): Result<List<MvItem>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = JSONObject().put("video", video ?: JSONObject.NULL).toString()
+            val req = authorizedBuilder("${baseUrl.trimEnd('/')}/api/client/v1/mv/$track", token)
+                .put(payload.toRequestBody(jsonMediaType))
+                .build()
+            val resp = try {
+                baseClient.newCall(req).execute()
+            } catch (_: java.io.IOException) {
+                error("连不上 TrackFerry，请检查网络后重试。")
+            }
+            resp.use {
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) error(extractErrorMessage(body, "保存 MV 失败：HTTP ${resp.code}"))
+                parseMvItemsJson(body)
+            }
+        }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
     }
 
     /** 视频地址。登录放在请求头里，不写进地址。 */
@@ -706,7 +767,30 @@ class ClientApiService(
         }
     }
 
-    data class FavoritePage(val tracks: List<Track>, val total: Int)
+    /** 收藏里的一首：[places] 是它收藏在哪几处的名字，[state] 是 library、online 或 missing，[linked] 表示对上了曲库里的歌。 */
+    data class FavoriteRow(
+        val track: Track,
+        val state: String,
+        val places: List<String>,
+        val byName: Boolean,
+        val why: String,
+        val linked: Boolean,
+        val ref: String = "",
+    )
+
+    /** [rows] 和 [tracks] 一一对应；旧服务端没有这些信息时是空的。[sources] 是（标识，名字）。 */
+    data class FavoritePage(
+        val tracks: List<Track>,
+        val total: Int,
+        val rows: List<FavoriteRow> = emptyList(),
+        val sources: List<Pair<String, String>> = emptyList(),
+        val unavailable: List<String> = emptyList(),
+        val about: ListAbout? = null,
+        val next: Int = tracks.size,
+    ) {
+        /** 有几个来源，或有不在曲库里的歌时，每行写明来源和状态（规则同网页收藏页）。 */
+        val mixed: Boolean = rows.isNotEmpty() && (sources.size > 1 || rows.any { !it.linked })
+    }
 
     suspend fun getFavorites(
         baseUrl: String,
@@ -723,35 +807,53 @@ class ClientApiService(
             baseClient.newCall(req).execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) error(extractErrorMessage(body, "获取收藏失败：HTTP ${resp.code}"))
-                val root = JSONObject(body)
-                check(root.optJSONArray("entries") != null || root.optJSONArray("tracks") != null) { "收藏清单无效" }
-                val rows = parsePlaylistEntriesJson(body, baseUrl, token, qualityKey)
-                    .map { it.first.copy(isFavorite = true) }
-                FavoritePage(rows, root.optInt("total", from + rows.size))
+                parseFavoritePage(body, baseUrl, token, qualityKey, from)
             }
         }
     }
 
-    private fun checkFavoriteWrite(text: String, enabled: Boolean): Boolean {
-        val response = JSONObject(text)
-        if (response.has("targets")) {
-            val outcome = TfCoreBridge.writeOutcome(response) ?: error("未收到有效的收藏结果")
-            check(outcome.getString("error").isBlank()) { outcome.getString("error") }
+    internal suspend fun favoriteState(baseUrl: String, token: String, trackId: String): FavoriteState =
+        withContext(Dispatchers.IO) {
+            val path = trackId.toLongOrNull()?.let { "tracks/$it/favorite" }
+                ?: "online/favorite?key=${encodeQuery(trackId.removePrefix("online:"))}"
+            val req = authorizedBuilder("${baseUrl.trimEnd('/')}/api/library/$path", token).get().build()
+            baseClient.newCall(req).execute().use { resp ->
+                val text = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) error(extractErrorMessage(text, "无法读取收藏位置，请刷新后重试"))
+                val root = JSONObject(text)
+                val locations = root.optJSONArray("locations") ?: JSONArray()
+                FavoriteState(root.getBoolean("favorite"), List(locations.length()) { i ->
+                    val location = locations.getJSONObject(i)
+                    val id = location.getString("id")
+                    check(id.isNotBlank()) { "无法确认收藏位置" }
+                    id to location.optString("name").ifBlank { id }
+                })
+            }
         }
-        check(response.opt("favorite") == enabled) { "服务器未确认收藏状态" }
-        return true
+
+    private fun checkFavoriteWrite(text: String, enabled: Boolean, targets: List<String>): FavoriteWrite {
+        val response = JSONObject(text)
+        val favorite = response.opt("favorite") as? Boolean ?: error("服务器未确认收藏状态")
+        val results = if (response.has("targets")) WriteResults.parse(response, targets) else {
+            check(targets.isEmpty() && favorite == enabled) { "服务器未确认收藏状态" }
+            WriteResults(emptyList())
+        }
+        // 只移除一个位置时，别处仍可能收藏着这首歌。
+        return FavoriteWrite(favorite, results)
     }
 
-    suspend fun addFavorite(
+    internal suspend fun addFavorite(
         baseUrl: String,
         token: String,
         trackId: Long? = null,
         onlineKey: String? = null,
         title: String? = null,
         artist: String? = null,
-    ): Result<Boolean> = withContext(Dispatchers.IO) {
+        targets: List<String> = emptyList(),
+    ): Result<FavoriteWrite> = withContext(Dispatchers.IO) {
         runCatching {
             val payload = JSONObject().apply {
+                if (targets.isNotEmpty()) put("targets", JSONArray(targets))
                 if (trackId != null) put("track_id", trackId)
                 if (!onlineKey.isNullOrBlank()) put("online", onlineKey)
                 if (!title.isNullOrBlank()) put("title", title)
@@ -762,17 +864,18 @@ class ClientApiService(
                 .build()
             baseClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) error(extractErrorMessage(resp.body?.string().orEmpty(), "添加收藏失败：HTTP ${resp.code}"))
-                checkFavoriteWrite(resp.body?.string().orEmpty(), true)
+                checkFavoriteWrite(resp.body?.string().orEmpty(), true, targets)
             }
         }
     }
 
-    suspend fun removeFavorite(
+    internal suspend fun removeFavorite(
         baseUrl: String,
         token: String,
         trackId: Long? = null,
         onlineKey: String? = null,
-    ): Result<Boolean> = withContext(Dispatchers.IO) {
+        targets: List<String> = emptyList(),
+    ): Result<FavoriteWrite> = withContext(Dispatchers.IO) {
         runCatching {
             val queryPart = when {
                 trackId != null -> "track_id=$trackId"
@@ -780,11 +883,12 @@ class ClientApiService(
                 else -> error("缺少 track_id 或 online 参数")
             }
             val req = authorizedBuilder("${baseUrl.trimEnd('/')}/api/client/v1/favorites?$queryPart", token)
-                .delete()
+                .delete(if (targets.isEmpty()) null else JSONObject().put("targets", JSONArray(targets))
+                    .toString().toRequestBody(jsonMediaType))
                 .build()
             baseClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) error(extractErrorMessage(resp.body?.string().orEmpty(), "取消收藏失败：HTTP ${resp.code}"))
-                checkFavoriteWrite(resp.body?.string().orEmpty(), false)
+                checkFavoriteWrite(resp.body?.string().orEmpty(), false, targets)
             }
         }
     }
@@ -889,7 +993,7 @@ class ClientApiService(
             val req = authorizedBuilder(url, token).get().build()
             baseClient.newCall(req).execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) error(extractErrorMessage(body, "获取文件夹详情失败：HTTP ${resp.code}"))
+                if (!resp.isSuccessful) throw parseAdminApiException(resp.code, body)
                 parseFolderDetailJson(JSONObject(body), baseUrl, token, qualityKey)
             }
         }
@@ -1116,7 +1220,9 @@ class ClientApiService(
             val req = authorizedBuilder(sb.toString(), token).get().build()
             baseClient.newCall(req).execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) error(extractErrorMessage(body, "获取热评失败：HTTP ${resp.code}"))
+                if (!resp.isSuccessful) {
+                    throw HttpStatusException(resp.code, extractErrorMessage(body, "获取热评失败：HTTP ${resp.code}"))
+                }
                 parseCommentsPageJson(body)
             }
         }
@@ -1447,8 +1553,16 @@ class ClientApiService(
 
     companion object {
         internal fun parseMvListJson(body: String, etag: String): MvList {
-            val tracks = JSONObject(body).optJSONArray("tracks") ?: JSONArray()
-            return MvList(etag, (0 until tracks.length()).mapNotNullTo(HashSet()) { i -> tracks.optLong(i).takeIf { it > 0 } })
+            val root = JSONObject(body)
+            val tracks = root.optJSONArray("tracks") ?: JSONArray()
+            val set = (0 until tracks.length()).mapNotNullTo(HashSet()) { i -> tracks.optLong(i).takeIf { it > 0 } }
+            return MvList(etag = etag, tracks = set, rev = root.optString("rev", ""), anyVideo = set.isNotEmpty())
+        }
+
+        internal fun parseMvPoolJson(body: String): MvPoolResult {
+            val root = JSONObject(body)
+            val items = parseMvItemsJson(body)
+            return MvPoolResult(items = items, total = root.optInt("total", items.size), supported = true)
         }
 
         internal fun parseMvItemsJson(body: String): List<MvItem> {
@@ -1464,6 +1578,7 @@ class ClientApiService(
                     height = v.optInt("height"),
                     durationMs = v.optLong("duration_ms"),
                     size = v.optLong("size"),
+                    auto = v.optBoolean("auto", false),
                 )
             }
         }
@@ -1689,7 +1804,8 @@ class ClientApiService(
                 .ifBlank { json.optString("tlyric") }
                 .ifBlank { null }
             val offsetMs = json.optLong("offset_ms", 0L)
-            return LyricsPayload(lrc = lrc, translation = trans, offsetMs = offsetMs)
+            return LyricsPayload(lrc, trans, offsetMs, json.optString("from"),
+                json.optString("choice").ifBlank { "auto" }, json.optString("origin"))
         }
 
         fun parsePlaylistsJson(body: String, baseUrl: String = ""): List<Playlist> {
@@ -1748,6 +1864,44 @@ class ClientApiService(
                 lastPlayedPositionMs = progress?.optLong("position_ms", 0L) ?: json.optLong("position_ms", 0L),
             )
         }
+
+        internal fun entryRow(e: JSONObject, track: Track, ref: String = e.optString("ref")) =
+                FavoriteRow(
+                    track = track,
+                    state = e.optString("state"),
+                    places = e.optJSONArray("locations").objects().map { it.optString("name") }.filter { it.isNotBlank() },
+                    byName = e.optBoolean("by_name"),
+                    why = e.optString("why"),
+                    linked = e.optJSONObject("track") != null,
+                    ref = ref,
+                )
+
+        internal fun parseFavoritePage(
+            body: String,
+            baseUrl: String = "",
+            token: String = "",
+            qualityKey: String = "original",
+            from: Int = 0,
+        ): FavoritePage {
+            val root = JSONObject(body)
+            val entries = root.optJSONArray("entries")
+            check(entries != null || root.optJSONArray("tracks") != null) { "收藏清单无效" }
+            val tracks = parsePlaylistEntriesJson(body, baseUrl, token, qualityKey).map { it.first.copy(isFavorite = true) }
+            fun named(key: String) = root.optJSONArray(key).objects().map { it.optString("id") to it.optString("name") }
+            val rows = entries.objects().zip(tracks) { e, track -> entryRow(e, track) }
+            return FavoritePage(
+                tracks = tracks,
+                total = root.optInt("total", from + tracks.size),
+                next = from + tracks.size,
+                rows = rows,
+                sources = named("sources"),
+                unavailable = named("unavailable").map { it.second },
+                about = ListAbout.from(root),
+            )
+        }
+
+        private fun JSONArray?.objects(): List<JSONObject> =
+            if (this == null) emptyList() else (0 until length()).mapNotNull(::optJSONObject)
 
         /** 解析 `/api/library/playlists/{guid}` 的 `entries`（保留曲库曲、在线曲与失效曲及真实 `entry.ref`）。 */
         fun parsePlaylistEntriesJson(
@@ -1943,7 +2097,7 @@ class ClientApiService(
                 val subtitle = when {
                     !online -> "离线"
                     playingTitle.isNotBlank() -> playingTitle
-                    else -> "空闲"
+                    else -> "待播"
                 }
                 result.add(
                     OutputTarget(
@@ -1967,7 +2121,7 @@ class ClientApiService(
                     OutputTarget(
                         id = id,
                         name = name,
-                        subtitle = if (online) "空闲" else "离线",
+                        subtitle = if (online) "待播" else "离线",
                         kind = OutputKind.Cast,
                         isOnline = online,
                         volume = 0.60f,
@@ -2161,7 +2315,31 @@ class ClientApiService(
             )
         }
 
-        private fun parsePlaylistObject(obj: JSONObject, baseUrl: String = ""): Playlist {
+        /** `/api/library/shelf` 里服务端挑出的常见歌手。 */
+        internal fun parseShelfArtists(obj: JSONObject, baseUrl: String): List<Artist> {
+            val arr = obj.optJSONArray("artists") ?: return emptyList()
+            return buildList {
+                for (i in 0 until arr.length()) {
+                    val a = arr.optJSONObject(i) ?: continue
+                    val name = a.optString("name").ifBlank { continue }
+                    add(
+                        Artist(
+                            id = "art-${abs(name.hashCode())}", name = name, bio = "",
+                            trackCount = a.optInt("tracks"), albumCount = a.optInt("albums"),
+                            artwork = paletteForSeed(name), coverUrl = resolveCoverUrl(baseUrl, a.optString("cover")),
+                        ),
+                    )
+                }
+            }
+        }
+
+        internal fun playlistSources(root: JSONObject): List<PlaylistSource> = root.optJSONArray("sources").objects()
+            .mapNotNull { item ->
+                val id = item.optString("id").ifBlank { return@mapNotNull null }
+                PlaylistSource(id, item.optString("name").ifBlank { id }, item.optBoolean("can_create", id == "local"))
+            }.distinctBy { it.id }.ifEmpty { listOf(PlaylistSource.Local) }
+
+        internal fun parsePlaylistObject(obj: JSONObject, baseUrl: String = ""): Playlist {
             val id = obj.optString("id").ifBlank { obj.optString("guid").ifBlank { "pl-${abs(obj.toString().hashCode())}" } }
             val guid = obj.optString("guid").ifBlank { id }
             val name = obj.optString("name", "未命名歌单")
@@ -2235,8 +2413,8 @@ class ClientApiService(
             val updated = obj.optString("updated_label")
                 .ifBlank { obj.optString("updated_at") }
                 .ifBlank {
-                    val ms = obj.optLong("synced_ms", obj.optLong("synced_at_ms", 0L))
-                    if (ms > 0L) formatCommentTime(ms) else ""
+                    val ms = obj.optLong("synced_ms", obj.optLong("synced_at_ms", obj.optJSONObject("list")?.optLong("synced_ms") ?: 0L))
+                    if (ms > 0L) "${com.trackferry.nativeapp.core.agoText(ms, days = false)}更新" else ""
                 }
             val arr = obj.optJSONArray("entries")
                 ?: obj.optJSONArray("items")
