@@ -92,6 +92,7 @@ class QueueAndAllSongsTest {
             assertTrue(repo.isPlaylistTracksStale("local:1"))
 
             // 在线读取成功后更新缓存并清标记，下次不再重复请求服务端
+            val caller = Thread.currentThread()
             val refreshed = loadPlayablePlaylist(
                 app = null,
                 mirrorRepository = null,
@@ -101,7 +102,18 @@ class QueueAndAllSongsTest {
                 online = true,
                 fetchRemote = {
                     remoteCalls++
-                    JSONObject("""{"total":2,"entries":[{"id":1,"title":"甲"},{"id":2,"title":"乙"}]}""")
+                    // 歌单已解析，不能在请求方（页面线程）重新展开整张清单。
+                    object : JSONObject("""{"total":2,"entries":[{"id":1,"title":"甲"},{"id":2,"title":"乙"}]}""") {
+                        override fun optJSONArray(name: String?): org.json.JSONArray? {
+                            if (name == "entries") assertFalse(Thread.currentThread() === caller)
+                            return super.optJSONArray(name)
+                        }
+
+                        override fun toString(): String {
+                            assertFalse(Thread.currentThread() === caller)
+                            return super.toString()
+                        }
+                    }
                 },
             )
             assertEquals(listOf("1", "2"), refreshed.map { it.id })

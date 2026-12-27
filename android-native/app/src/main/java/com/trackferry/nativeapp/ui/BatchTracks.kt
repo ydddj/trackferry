@@ -41,6 +41,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.trackferry.nativeapp.TrackFerryApp
@@ -59,8 +60,10 @@ private val selectionSaver = Saver<TrackSelection, LongArray>(save = { it.save()
 
 /** 在页面持有，标题滚出 LazyColumn 时不能卸掉底栏。换页、切标签和退出动画都要交还播放条。 */
 @Composable
-internal fun rememberTrackSelection(key: String, tracks: List<Track>, paged: Boolean = false): TrackSelection {
+internal fun rememberTrackSelection(key: String, tracks: List<Track>, paged: Boolean = false, ready: Boolean = true): TrackSelection {
     val selection = rememberSaveable(key, saver = selectionSaver) { TrackSelection() }
+    // 首批只供浏览。让恢复的选择继续由 Saver 保存，完整列表到达前不挂底栏、不裁剪。
+    if (!ready) return remember { TrackSelection() }
     val host = LocalBatchBar.current
     val visible = LocalTabActive.current
     // 应用被回收后重建时列表还是空的，等第一批歌到了再剔除已选
@@ -82,7 +85,7 @@ internal fun rememberTrackSelection(key: String, tracks: List<Track>, paged: Boo
 }
 
 @Composable
-internal fun BatchSelectButton(selection: TrackSelection, tracks: List<Track>, paged: Boolean = false, radius: Dp = L.spaceSmDp) {
+internal fun BatchSelectButton(selection: TrackSelection, tracks: List<Track>, paged: Boolean = false, radius: Dp = L.spaceSmDp, enabled: Boolean = true) {
     val context = LocalContext.current
     val active = selection.active
     if (!active && (tracks.isEmpty() || !AdminApiHelper.rememberIsLive(context.applicationContext as? TrackFerryApp))) return
@@ -90,13 +93,13 @@ internal fun BatchSelectButton(selection: TrackSelection, tracks: List<Track>, p
     val fill by animateColorAsState(if (active) palette.stone.copy(alpha = 0.1f) else Color.Transparent,
         if (ValueAnimator.areAnimatorsEnabled()) tween(200) else snap(), label = "BatchToggle")
     Box(Modifier.height(L.chipHeightDp).semantics { selected = active }
-        .clickable(role = Role.Button, indication = null, interactionSource = remember { MutableInteractionSource() }) {
+        .clickable(enabled = enabled, role = Role.Button, indication = null, interactionSource = remember { MutableInteractionSource() }) {
             if (active) selection.exit()
             else if (!selection.enter(tracks, paged)) Toast.makeText(context, "没有可加入的曲库歌曲", Toast.LENGTH_LONG).show()
         }, contentAlignment = Alignment.Center) {
         Box(Modifier.height(L.folderResumeHeightDp).background(fill, RoundedCornerShape(radius))
             .padding(horizontal = L.spaceXlDp), contentAlignment = Alignment.Center) {
-            Text(if (active) "完成" else "多选", color = if (active) palette.stoneHi else palette.ink2,
+            Text(if (active) "完成" else "多选", color = if (active) palette.stoneHi else if (enabled) palette.ink2 else palette.ink3,
                 fontSize = DesignTokens.TypeSize.folderNote, maxLines = 1, softWrap = false)
         }
     }
@@ -176,34 +179,51 @@ internal fun BatchActionBar(selection: TrackSelection) {
 @Composable
 private fun BatchBar(count: Int, full: Boolean, paged: Boolean, onAll: () -> Unit, onCancel: () -> Unit, onAdd: () -> Unit) {
     val palette = LocalPalette.current
-    val style = TextStyle(fontSize = DesignTokens.TypeSize.folderNote, fontWeight = FontWeight(520))
-    NowBarSurface(Modifier.fillMaxWidth().height(L.nowBarHeightDp)
-        // 点击计数或按钮之间的空白不能勾到底下的歌。
-        .pointerInput(Unit) { detectTapGestures(onTap = {}) }
-        .spec("library.batch", L.nowBarRadiusDp, style, L.space3xlDp, L.spaceSmDp)) {
-        Row(Modifier.fillMaxSize().background(palette.bg.copy(alpha = 0.72f)).padding(start = L.space3xlDp, end = L.spaceSmDp),
-            verticalAlignment = Alignment.CenterVertically) {
-            Text("已选 $count 首", style = style, color = palette.ink, maxLines = 1, softWrap = false,
-                modifier = Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite })
-            BatchAction(if (full) "取消全选" else if (paged) "全选本页" else "全选", onAll)
-            BatchAction("取消", onCancel)
-            BatchAction("加入歌单", onAdd, primary = true, enabled = count > 0)
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        // 按最长状态留空间，选中数变化时按钮不跳。十个按钮汉字，计数含四位数约六个字宽。
+        val density = LocalDensity.current
+        val normal = DesignTokens.TypeSize.folderNote
+        val letters = 16
+        val rounding = L.hairlineDp * 3
+        val normalPadding = L.space3xlDp + L.spaceSmDp + L.spaceMdDp * 4 + L.space3xlDp * 2
+        val compact = with(density) { normal.toDp() * letters + normalPadding + rounding > maxWidth }
+        // 同网页 batch-tracks.css，放不下先收内边距，最后才限制放大。
+        val left = if (compact) L.spaceLgDp else L.space3xlDp
+        val right = if (compact) L.spaceXsDp else L.spaceSmDp
+        val allPad = if (compact) L.spaceXsDp else L.spaceMdDp
+        val fixed = left + right + (allPad + L.spaceMdDp + left) * 2 + rounding
+        val font = with(density) {
+            val limit = ((maxWidth - fixed) / letters).coerceAtLeast(L.hairlineDp)
+            if (normal.toDp() <= limit) normal else limit.toSp()
+        }
+        val style = TextStyle(fontSize = font, fontWeight = FontWeight(520))
+        NowBarSurface(Modifier.fillMaxWidth().height(L.nowBarHeightDp)
+            // 点击计数或按钮之间的空白不能勾到底下的歌。
+            .pointerInput(Unit) { detectTapGestures(onTap = {}) }
+            .spec("library.batch", L.nowBarRadiusDp, style, left, right)) {
+            Row(Modifier.fillMaxSize().background(palette.bg.copy(alpha = 0.72f)).padding(start = left, end = right),
+                verticalAlignment = Alignment.CenterVertically) {
+                Text("已选 $count 首", style = style, color = palette.ink, maxLines = 1, softWrap = false,
+                    modifier = Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite })
+                BatchAction(if (full) "取消全选" else if (paged) "全选本页" else "全选", onAll, font, allPad)
+                BatchAction("取消", onCancel, font, L.spaceMdDp)
+                BatchAction("加入歌单", onAdd, font, left, primary = true, enabled = count > 0)
+            }
         }
     }
 }
 
 @Composable
-private fun BatchAction(label: String, onClick: () -> Unit, primary: Boolean = false, enabled: Boolean = true) {
+private fun BatchAction(label: String, onClick: () -> Unit, font: TextUnit, pad: Dp, primary: Boolean = false, enabled: Boolean = true) {
     val palette = LocalPalette.current
     Box(Modifier.height(L.chipHeightDp).alpha(if (enabled) 1f else 0.42f).clip(RoundedCornerShape(L.chipRadiusDp))
         .background(if (primary) palette.stone else Color.Transparent).clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-        .padding(horizontal = if (primary) L.space3xlDp else L.spaceMdDp), contentAlignment = Alignment.Center) {
-        val font = DesignTokens.TypeSize.folderNote
+        .padding(horizontal = pad), contentAlignment = Alignment.Center) {
         Text(
             label,
             // 按钮都是全角汉字。整字宽度向上留出像素取整的余量，内边距单独保留。
             modifier = Modifier.width(with(LocalDensity.current) { font.toDp() * label.length } + L.hairlineDp),
-            style = TextStyle(fontSize = font, lineHeight = DesignTokens.TypeSize.folderNoteLineHeight),
+            style = TextStyle(fontSize = font, lineHeight = font * (DesignTokens.TypeSize.folderNoteLineHeight.value / DesignTokens.TypeSize.folderNote.value)),
             textAlign = TextAlign.Center,
             color = if (primary) palette.inkOnStone else palette.ink2,
             maxLines = 1,
@@ -243,7 +263,7 @@ private fun BatchAddSheet(songs: List<Track>, onClose: () -> Unit, onDone: () ->
 }
 
 @Composable
-internal fun FolderAddAll(folderId: String, count: Int) {
+internal fun FolderAddAll(folderId: String, count: Int, enabled: Boolean) {
     val context = LocalContext.current
     val app = context.applicationContext as? TrackFerryApp ?: return
     if (!AdminApiHelper.rememberIsLive(app) || count <= 0) return
@@ -254,7 +274,7 @@ internal fun FolderAddAll(folderId: String, count: Int) {
     var loading by remember(folderId, session, active) { mutableStateOf(false) }
     fun notify(text: String) = Toast.makeText(context, text, Toast.LENGTH_LONG).show()
     val limitMessage = "一次最多加入 2,000 首，请进入子目录操作"
-    PwaButton(if (loading) "正在读取…" else "加入歌单", small = true, enabled = !loading, onClick = {
+    PwaButton(if (loading) "正在读取…" else "加入歌单", small = true, enabled = enabled && !loading, onClick = {
         if (count > selectionLimit) notify(limitMessage) else {
             loading = true
             scope.launch {

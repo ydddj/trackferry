@@ -8,6 +8,7 @@ type CueSource struct {
 	Size       int64
 	Rate, Bits int
 	DeclaredMS int64
+	DTS        bool `json:",omitempty"` // standalone DTS uses the same verified MP3 path
 }
 
 // Cue is kept only for verified songs. A new scan generation gets its own

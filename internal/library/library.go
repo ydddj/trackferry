@@ -335,7 +335,7 @@ func (l *Library) ChangeMusicDir(ctx context.Context, override, dir string, move
 		if err != nil {
 			return err
 		}
-		rows = slices.DeleteFunc(rows, func(t store.TrackRow) bool { return t.GUID == "" })
+		rows = slices.DeleteFunc(rows, func(t store.TrackRow) bool { return !t.Remote() })
 		expected = version
 		next, err = l.prepareIndex(ctx, rows, version, dir, settings)
 		if err != nil {
@@ -445,7 +445,7 @@ func (l *Library) prepareIndex(ctx context.Context, rows []store.TrackRow, versi
 		return nil, err
 	}
 	for i := range rows {
-		if rows[i].GUID == "" {
+		if !rows[i].Remote() {
 			rows[i].ListRoot = scope
 			// Songs of an extra folder belong to that folder: they stay the same songs when the
 			// music folder is changed, and are never taken for another's under the same name.
@@ -459,6 +459,14 @@ func (l *Library) prepareIndex(ctx context.Context, rows []store.TrackRow, versi
 	if err != nil {
 		return nil, err
 	}
+	var singles, refs map[string]string
+	if _, on := rank[KindFeiniu]; on && cueScope != "" {
+		files, err := l.st.FeiniuCueFiles(ctx, cueScope)
+		if err != nil {
+			return nil, err
+		}
+		singles, refs = feiniuSingles(rows, files)
+	}
 	rows, twins := l.twin(rows, rank)
 	sources := make([]FolderSourceInfo, 0, len(src.Order))
 	for _, k := range src.Order {
@@ -469,6 +477,7 @@ func (l *Library) prepareIndex(ctx context.Context, rows []store.TrackRow, versi
 		sources = append(sources, FolderSourceInfo{Kind: k, Name: name})
 	}
 	idx := newIndex(rows).join(twins)
+	idx.feiniu = feiniuCues{cueScope, singles, refs}
 	idx.version = version
 	idx.listRoot, idx.extraScopes = scope, extras
 	idx.folderPaths = paths
@@ -857,7 +866,7 @@ func (l *Library) scan(ctx context.Context) (err error) {
 		}
 	}
 	for i, t := range l.idx.rows {
-		if t.GUID != "" {
+		if t.Remote() {
 			continue
 		}
 		if o, ok := l.idx.stored[i]; ok {
@@ -868,7 +877,7 @@ func (l *Library) scan(ctx context.Context) (err error) {
 	}
 	for _, ts := range l.idx.twins {
 		for _, t := range ts {
-			if t.GUID == "" {
+			if !t.Remote() {
 				rememberCue(t)
 				known[t.Path] = t
 			}
@@ -1010,7 +1019,7 @@ func topFolders(dir string, entries []fs.DirEntry, extras []ExtraFolder) (roots,
 func (l *Library) dropGone(ctx context.Context, rep *Report, roots []string, empty bool, known map[string]store.TrackRow, videos *videoScan, now time.Time) error {
 	n := 0 // songs of the music folder itself
 	for p, t := range known {
-		if t.GUID == "" && !l.inExtra(p) {
+		if !t.Remote() && !l.inExtra(p) {
 			n++
 		}
 	}

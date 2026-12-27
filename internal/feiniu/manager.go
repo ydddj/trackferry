@@ -47,10 +47,11 @@ type Manager struct {
 	expired bool
 	lastErr string
 
-	lyrics     map[string]string
-	cue        map[string]bool // also guards callers holding a pre-scan opener
-	cueSlot    cueSlot
-	IndexedCue func(guid string) bool // persisted songs before the first listing
+	lyrics        map[string]string
+	cue           map[string]string // also guards callers holding a pre-scan opener
+	cueSlot       cueSlot
+	IndexedSingle func(guid, fileKey string) bool
+	IndexedCue    func(guid string) bool // persisted songs before the first listing
 }
 
 // NewManager loads a previous session from path.
@@ -430,9 +431,15 @@ func (m *Manager) Cover(ctx context.Context, id string, size string) (*http.Resp
 	return c.media(ctx, c.http, "/static/cover", q, "")
 }
 
-var ErrCue = errors.New("整轨歌曲只能按单曲转码")
+var ErrCue = errors.New("飞牛分轨和 DTS 歌曲只能播放核对过的 MP3")
 
 func (m *Manager) markCue(c *client, songs []Song) {
+	m.recordCues(c, songs, true)
+}
+
+// Favorites and playlists can omit audioSpec, isCue and createdAt. They can
+// guard an unknown GUID, but cannot replace or remove the library's file key.
+func (m *Manager) recordCues(c *client, songs []Song, full bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.cl != c {
@@ -442,13 +449,17 @@ func (m *Manager) markCue(c *client, songs []Song) {
 		if s.GUID == "" {
 			continue
 		}
-		if s.Cue {
+		if s.Cue || s.DTS() {
 			if m.cue == nil {
-				m.cue = make(map[string]bool)
+				m.cue = make(map[string]string)
 			}
-			m.cue[s.GUID] = true
+			if full {
+				m.cue[s.GUID] = s.CueFileKey()
+			} else if _, known := m.cue[s.GUID]; !known {
+				m.cue[s.GUID] = ""
+			}
 			delete(m.lyrics, s.GUID)
-		} else {
+		} else if full {
 			delete(m.cue, s.GUID)
 		}
 	}
@@ -456,9 +467,9 @@ func (m *Manager) markCue(c *client, songs []Song) {
 
 func (m *Manager) isCue(guid string) bool {
 	m.mu.RLock()
-	cue := m.cue[guid]
+	key, listed := m.cue[guid]
 	m.mu.RUnlock()
-	return cue || m.IndexedCue != nil && m.IndexedCue(guid)
+	return m.IndexedCue != nil && m.IndexedCue(guid) || listed && (m.IndexedSingle == nil || !m.IndexedSingle(guid, key))
 }
 
 // CueLyrics never supplements the per-track lyrics with album tags.

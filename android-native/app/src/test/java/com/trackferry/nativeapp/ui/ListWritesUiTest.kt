@@ -117,9 +117,31 @@ class ListWritesUiTest {
     private fun favorites(): Pair<(Track) -> Unit, (String) -> Unit> {
         var place by mutableStateOf("一")
         lateinit var tap: (Track) -> Unit
-        show { tap = rememberFavoriteAction(app, it, place) }
+        show { tap = rememberFavoriteAction(app, it, place, currentTrackId = place) }
         rule.waitForIdle()
         return { track: Track -> tap(track) } to { next: String -> place = next }
+    }
+
+    @Test fun retryAndTrackChangeDismissOnlyTheFavoriteFailure() {
+        failing = true
+        release.countDown()
+        val (tap, move) = favorites()
+        rule.runOnIdle { tap(song("1")) }
+        until { "歌1" in notice() }
+        rule.runOnIdle { move("二") }
+        until { notice().isEmpty() }
+        rule.runOnIdle { tap(song("2")) }
+        until { "歌2" in notice() }
+        failing = false
+        rule.runOnIdle { tap(song("2")) }
+        until { confirmed.isNotEmpty() }
+        assertTrue(notice().isEmpty())
+        failing = true
+        rule.runOnIdle { tap(song("3")) }
+        until { "歌3" in notice() }
+        rule.runOnIdle { app.playbackStore.showSuccess("另一项操作"); move("三") }
+        rule.waitForIdle()
+        assertEquals("另一项操作", notice())
     }
 
     @Test fun favoriteFinishesAfterTheSongChangesAndTwoSongsBothCount() {

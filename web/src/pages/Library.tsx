@@ -26,7 +26,7 @@ import { trackHere } from '../here';
 import type { ListPlayback } from '../playback';
 import { day, length } from '../copy';
 import { Singers } from '../components/Singers';
-import { catalogSort, href, type CatalogKind, type CatalogSort, type Place } from '../nav';
+import { catalogSort, href, scrollBehavior, type CatalogKind, type CatalogSort, type Place } from '../nav';
 import { songPicture, useBackdrop } from '../stage/Stage';
 import './library-catalog.css';
 import { sourceDisplayName, sourceTooltip } from '../route';
@@ -37,10 +37,10 @@ import { FoldersPage } from './Folders';
 
 type Nav = (p: Place, from?: Element | null) => void;
 
-export function Library({ place, devices, navigate }: { place: Place; devices: Device[]; navigate: Nav }) {
+export function Library({ place, devices, navigate, folderRows }: { place: Place; devices: Device[]; navigate: Nav; folderRows?: number }) {
   if (place.kind === 'missing' && !localPlayer()) return <MissingPage navigate={navigate} />;
   const props = { devices, navigate };
-  if (place.kind === 'folders' || place.kind === 'folder') return <FoldersPage folderId={place.kind === 'folder' ? place.id : undefined} {...props} />;
+  if (place.kind === 'folders' || place.kind === 'folder') return <FoldersPage folderId={place.kind === 'folder' ? place.id : undefined} initialRows={folderRows} {...props} />;
   if (place.kind === 'artists' || place.kind === 'albums' || place.kind === 'tracks') return <Catalog kind={place.kind} place={place} {...props} />;
   return <>
     {(!localPlayer() || place.kind) && <div className={`library-output ${place.kind ? '' : 'is-front'}`}>{localPlayer() ? <QueueButton /> : <PlaybackTarget devices={devices} />}</div>}
@@ -334,7 +334,7 @@ function PlaylistsPage({ devices, navigate }: { devices: Device[]; navigate: Nav
       {!!data?.unavailable?.length && loaded === source && <Notice tone="warn" title={`${data.unavailable.map((entry) => entry.name).join('、')}的歌单暂时读不到`} />}
       {!lists && !error && <div className="boot"><span className="spinner" /></div>}
       {lists && lists.length > 12 && <Filter q={q} setQ={setQ} label="找歌单" />}
-      {lists?.length === 0 && <p className="muted">{source === 'all' ? '还没有歌单。' : source === 'local' ? '还没有本地歌单。' : '这个曲库还没有歌单。'}</p>}
+      {lists?.length === 0 && !error && !data?.unavailable?.length && <p className="list-hint" role="status">{source === 'all' ? '还没有歌单，点上方的「＋」新建。' : source === 'local' ? '还没有本地歌单。' : '这个曲库还没有歌单。'}</p>}
       {lists && lists.length > 0 && !hit.length && <p className="muted">没有叫这个名字的歌单。</p>}
       <ul className="list-grid">{hit.slice(0, shown).map((l) => <ListTile key={l.guid} l={l} devices={devices} navigate={navigate} />)}</ul>
       {hit.length > shown && <More onMore={grow} />}
@@ -394,7 +394,9 @@ function FavoritesPage({ devices, navigate }: { devices: Device[]; navigate: Nav
         ? <MixedEntries entries={fav.entries} collection={collection} devices={devices} navigate={navigate} />
         : fav ? <Tracks tracks={fav.tracks ?? []} from={{ collection }} devices={devices} showAlbum navigate={navigate} /> : !error && <div className="boot"><span className="spinner" /></div>}
       {fav && loaded < total && <More busy={busy} onMore={() => load(loaded)} />}
-      {fav && total === 0 && <p className="muted">还没有收藏。</p>}
+      {fav && total === 0 && !error && !fav.unavailable?.length && (
+        <p className="list-hint" role="status">{source ? '这个曲库还没有收藏。' : '在曲库里点歌曲旁的红心，就能在这里找到它。'}</p>
+      )}
     </article>
   );
 }
@@ -772,7 +774,7 @@ function AllSongs({ total, devices, navigate }: { total: number; devices: Device
   }, [near, page, sort, key]);
   const turn = (next: number) => {
     setPage(next);
-    box.current?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+    box.current?.scrollIntoView({ block: 'start', behavior: scrollBehavior() });
   };
   return (
     <section className="shelf all-songs" ref={box} aria-busy={near && !data && !error}>
@@ -875,7 +877,7 @@ function Catalog({ kind, place, devices, navigate }: { kind: CatalogKind; place:
       </div>
       <header className="catalog-head">
         <h1 ref={heading} tabIndex={-1}>全部{title}</h1>
-        {data && <span className="num catalog-count" role="status">{data.total.toLocaleString('zh-CN')} {catalogUnits[kind]}</span>}
+        <span className="num catalog-count" role="status">{data && <>{data.total.toLocaleString('zh-CN')} {catalogUnits[kind]}</>}</span>
         {kind === 'tracks' && <Play what={{ collection: { source: 'library_random' } }} title="曲库随机歌曲" devices={devices} label="随机播放" />}
       </header>
       <div className="catalog-bar">
@@ -1052,7 +1054,7 @@ function ArtistPage({ name, devices, navigate }: { name: string; devices: Device
       {tracks && tracks.length > 0 && (
         <section className="shelf"><header className="shelf-head"><h2>歌曲</h2><BatchSelectButton batch={batch} /></header>{tracks.length > 30 && <Filter q={q} setQ={setQ} label={`在${name}的歌里找`} />}
           <Tracks tracks={hit.slice(0, shown)} from={from} devices={devices} showAlbum by={name} navigate={navigate} selection={batch.selection} />
-          {q.trim() && !hit.length && <p className="muted">没有找到。</p>}
+          {q.trim() && !hit.length && <p className="list-hint" role="status">没找到，换个歌名或专辑名试试。</p>}
           {shown < hit.length && <More onMore={grow} />}
         </section>
       )}

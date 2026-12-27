@@ -1278,7 +1278,7 @@ fun SpeakersAlarmsPage(onBack: () -> Unit, onLinkAccount: () -> Unit = {}, onOpe
             title = if (currentMe.canSettings) "音箱" else "音乐闹钟",
             scrolled = scrolled,
             onBack = onBack,
-            onScrollTop = { scope.launch { listState.animateScrollToItem(0) } },
+            onScrollTop = { scope.launch { listState.scrollToPageItem(0) } },
             modifier = Modifier.align(Alignment.TopCenter),
         )
 

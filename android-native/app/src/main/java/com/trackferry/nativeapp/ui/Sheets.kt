@@ -28,6 +28,7 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
@@ -49,6 +50,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
@@ -102,6 +104,7 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -438,7 +441,7 @@ internal fun QueueSheetContent(
             Spacer(Modifier.height(DesignTokens.Layout.trackCoverRadiusDp))
             androidx.compose.foundation.layout.FlowRow(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = DesignTokens.Layout.space3xlDp),
-                horizontalArrangement = Arrangement.spacedBy(DesignTokens.Layout.dockBottomMarginDp),
+                horizontalArrangement = Arrangement.spacedBy(DesignTokens.Layout.space2xlDp),
                 verticalArrangement = Arrangement.spacedBy(DesignTokens.Layout.spaceMdDp),
             ) {
                 if (showReorder) QueueTool(if (editingOrder) "完成排序" else "调整顺序", editingOrder) { editingOrder = !editingOrder }
@@ -515,6 +518,7 @@ internal fun QueueSheetContent(
                     ) {
                         if (editingOrder) {
                             QueueMoveButton("↑", "上移${track.title}", pos > 0) { onMoveItem(origIdx, upcomingEntries[pos - 1].first) }
+                            Spacer(Modifier.width(DesignTokens.Layout.folderBarDp))
                             QueueMoveButton("↓", "下移${track.title}", pos < upcomingEntries.lastIndex) { onMoveItem(origIdx, upcomingEntries[pos + 1].first) }
                         }
                     }
@@ -590,7 +594,7 @@ private fun QueueHeading(text: String) {
 
 /** 播放列表里的一首：本机和音箱共用（网页 `.q-song` 和 `.q-x`）。 */
 @Composable
-private fun QueueSongRow(
+internal fun QueueSongRow(
     artwork: com.trackferry.nativeapp.model.ArtworkPalette,
     coverUrl: String?,
     title: String,
@@ -680,10 +684,14 @@ private fun QueueSongRow(
             }
         }
         trailing()
-        if (busy) PlaybackSpinner() else if (onRemove != null) {
+        if (busy) {
+            Box(Modifier.size(DesignTokens.Layout.folderChildArtDp, DesignTokens.Layout.searchBoxHeightDp), contentAlignment = Alignment.Center) {
+                PlaybackSpinner()
+            }
+        } else if (onRemove != null) {
             Box(
                 modifier = Modifier
-                    .size(DesignTokens.Layout.folderChildArtDp)
+                    .size(DesignTokens.Layout.folderChildArtDp, DesignTokens.Layout.searchBoxHeightDp)
                     .clip(CircleShape)
                     .semantics { contentDescription = if (current) "移出$title，放下一首" else "移出$title" }
                     .clickable(enabled = enabled, role = Role.Button, onClick = onRemove),
@@ -702,11 +710,11 @@ private fun QueueTool(text: String, pressed: Boolean = false, onClick: () -> Uni
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
-            .heightIn(min = DesignTokens.Layout.folderResumeHeightDp)
-            .clip(RoundedCornerShape(DesignTokens.Layout.trackCoverRadiusDp))
+            .heightIn(min = DesignTokens.Layout.folderTouchDp)
+            .clip(RoundedCornerShape(DesignTokens.Layout.folderTagRadiusDp))
             .background(palette.ink.copy(alpha = if (pressed) 0.15f else 0.07f))
             .clickable(role = Role.Button, onClick = onClick)
-            .padding(horizontal = DesignTokens.Layout.playerCoverRadiusDp, vertical = DesignTokens.Layout.sheetHandleHeightDp),
+            .padding(horizontal = DesignTokens.Layout.folderIndentDp, vertical = DesignTokens.Layout.spaceSmDp),
     ) {
         Text(text = text, color = palette.ink, fontSize = DesignTokens.TypeSize.caption)
     }
@@ -717,7 +725,7 @@ private fun QueueMoveButton(mark: String, label: String, enabled: Boolean, onCli
     val palette = LocalPalette.current
     Box(
         modifier = Modifier
-            .size(DesignTokens.Layout.folderResumeHeightDp)
+            .size(DesignTokens.Layout.folderTouchDp)
             .clip(CircleShape)
             .semantics { contentDescription = label }
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
@@ -807,7 +815,7 @@ private fun QueueEqBars(tint: Color) {
 /**
  * 2. 曲目更多操作抽屉（严格对齐 `TrackMenu.tsx` & `app.css:1041-1045`）：
  * - 输出选择行「播放到 本机 ▾」可原地展开，不再压入二级 `Output` 弹窗；
- * - 双并排大按钮高度 52dp、圆角 20dp（左：反色 `ink` 底 + `inkInv` 字，右：液态玻璃高亮底）；
+ * - 双并排大按钮最小高度 52dp、圆角 20dp（左：反色 `ink` 底 + `inkInv` 字，右：液态玻璃高亮底）；
  * - 下方列表项统一最小高度 58dp、圆角 20dp、内边距 14dp/10dp。
  */
 @Composable
@@ -837,6 +845,7 @@ fun TrackMenuBottomSheet(
         visible = visible && track != null,
         title = track?.title.orEmpty(),
         subtitle = subtitle,
+        subtitleMaxLines = 2,
         onDismiss = onDismiss,
         showBack = showBack,
         onBack = onBack,
@@ -946,7 +955,8 @@ internal fun TrackMenuSheetContent(
                 }
                 if (searchOnline == true && length.isNotBlank()) said(length, Modifier.padding(start = DesignTokens.Layout.spaceMdDp))
                 if (!missing && onToggleFavorite != null) Box(
-                    Modifier.size(DesignTokens.Layout.nowBarCoverSizeDp).clip(CircleShape)
+                    Modifier.size(DesignTokens.Layout.folderTouchDp).clip(CircleShape)
+                        .alpha(if (checking) 0.42f else 1f)
                         .semantics { contentDescription = (if (favorite) "取消收藏" else "收藏") + track.title }
                         .clickable(enabled = !checking, role = Role.Button) {
                             onToggleFavorite(track.copy(isFavorite = favorite))
@@ -965,16 +975,16 @@ internal fun TrackMenuSheetContent(
             Spacer(Modifier.height(DesignTokens.Layout.spaceXlDp))
         }
 
-        // 并排双大按钮（严格对齐 app.css:1042：高 52dp，圆角 20dp）
+        // 网页两键同高。默认 52，大字换行时让两边一起长高。
         if (!missing) Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().heightIn(min = DesignTokens.Layout.searchBoxHeightDp).height(IntrinsicSize.Min),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             // 左按钮：高对比反色 palette.ink 底 + palette.inkInv 字
             Row(
                 modifier = Modifier
                     .weight(1f)
-                    .height(52.dp)
+                    .fillMaxHeight()
                     .clip(RoundedCornerShape(20.dp))
                     .background(palette.ink)
                     .clickable {
@@ -988,6 +998,8 @@ internal fun TrackMenuSheetContent(
                 Spacer(Modifier.width(8.dp))
                 Text(
                     text = if (searchOnline != null) "现在放" else "从这首开始",
+                    textAlign = TextAlign.Center,
+                    style = LocalTextStyle.current.copy(lineBreak = LineBreak.Heading),
                     color = palette.inkInv,
                     fontSize = 16.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -997,7 +1009,7 @@ internal fun TrackMenuSheetContent(
             Row(
                 modifier = Modifier
                     .weight(1f)
-                    .height(52.dp)
+                    .fillMaxHeight()
                     .clip(RoundedCornerShape(20.dp))
                     .background(glassHiBg)
                     .border(1.dp, glassHiRim, RoundedCornerShape(20.dp))
@@ -1012,6 +1024,8 @@ internal fun TrackMenuSheetContent(
                 Spacer(Modifier.width(8.dp))
                 Text(
                     text = "下一首放",
+                    textAlign = TextAlign.Center,
+                    style = LocalTextStyle.current.copy(lineBreak = LineBreak.Heading),
                     color = palette.ink,
                     fontSize = 16.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -1171,6 +1185,8 @@ private fun TrackMenuActionRow(
         Spacer(Modifier.width(12.dp))
         Text(
             text = label,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
             color = if (danger) palette.bad else palette.ink,
             fontSize = DesignTokens.TypeSize.body,
             fontWeight = FontWeight.Medium,

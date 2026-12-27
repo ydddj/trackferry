@@ -269,3 +269,46 @@ func TestCueVerifyPublishesReusablePriorBeforeSlowTrack(t *testing.T) {
 	close(slowRelease)
 	<-done
 }
+
+func TestDTSFailuresAndRetry(t *testing.T) {
+	ctx := t.Context()
+	l, _ := newLib(t, nil)
+	songs := []feiniu.Song{song(1, "微光", "纸船", "河畔.wav"), song(2, "南岛", "纸船", "灯影.wav"), song(3, "星河", "纸船", "旧梦.wav")}
+	for i := range songs {
+		songs[i].Duration = 305000
+		songs[i].Audio.Codec = "dts"
+		songs[i].Audio.SampleRate = 44100
+	}
+	songs[2].Duration = 0
+	f := &fakeRemote{linked: true, songs: songs, total: len(songs)}
+	cache := &fakeCueCache{failures: map[string]error{"g1": feiniu.ErrCueStart, "g2": feiniu.ErrCueLength}}
+	l.CueCache = cache
+	l.Servers = []Server{Feiniu{f}}
+	scan := func() {
+		t.Helper()
+		if err := l.Scan(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if l.Status().Last.CuePending > 0 {
+			if err := l.verifyCues(ctx, <-l.cueJobs); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	scan()
+	r := l.Status().Last
+	if l.Size() != 0 || r.SkippedBy[dtsUnavailable] != 1 || r.SkippedBy[dtsBadLength] != 1 || r.SkippedBy[dtsNoDuration] != 1 {
+		t.Fatal(r)
+	}
+	clear(cache.failures)
+	scan()
+	if l.Size() != 1 || !l.IsCue("g1") || cache.verified != 3 {
+		t.Fatal(l.Size(), cache.verified)
+	}
+	songs[1].Audio.Size++
+	songs[2].Duration = 305000
+	scan()
+	if l.Size() != 3 || l.Status().Last.Skipped != 0 || cache.verified != 5 {
+		t.Fatal(l.Status().Last)
+	}
+}

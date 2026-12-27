@@ -1675,8 +1675,26 @@
   }
 }
 
-/* 手指点的小按钮：外观不变，点按范围扩到 40px 上下。 */
 @media (pointer: coarse) {
+  /* 视图切换中间没有缝，给每个按钮单独留足宽度。整组与排序框等高。 */
+  .folder-section-tools:has(.folder-layout-seg) .choose { min-width: 124px; }
+  .folder-section-tools:has(.folder-layout-seg) .pick-btn { padding-inline: 12px; }
+  .folder-layout-seg button { width: 44px; height: 38px; }
+  .folder-layout-seg button,
+  .folders-toggle-btn,
+  .folder-card-play .play-hit {
+    position: relative;
+  }
+
+  .folder-layout-seg button::before,
+  .folders-toggle-btn::before,
+  .folder-card-play .play-hit::before {
+    content: '';
+    position: absolute;
+    inset: min(0px, 50% - 22px);
+  }
+
+  /* 目录树里的小按钮只扩到相邻行的边缘。 */
   .folders-tree-tool,
   .folders-tree-clear,
   .folders-tree-arrow {

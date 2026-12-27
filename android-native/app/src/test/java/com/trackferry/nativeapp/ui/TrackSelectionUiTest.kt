@@ -273,4 +273,34 @@ class TrackSelectionUiTest {
             assertEquals(0, selection.count)
         }
     }
+
+    @Test fun restoredFolderSelectionIsUnavailableUntilComplete() {
+        val track = SandboxRepository().library.value.tracks.first()
+        val all = (1..600).map { track.copy(id = it.toString(), sourceKey = "library") }
+        val host = mutableStateOf<TrackSelection?>(null)
+        val preview = mutableStateOf(false)
+        lateinit var selection: TrackSelection
+        val restore = StateRestorationTester(rule)
+        restore.setContent {
+            CompositionLocalProvider(LocalBatchBar provides host, LocalTabActive provides true) {
+                selection = rememberTrackSelection("folder:d", if (preview.value) all.take(64) else all, ready = !preview.value)
+            }
+        }
+        rule.runOnIdle {
+            selection.enter(all)
+            selection.toggle(500)
+        }
+        rule.waitForIdle()
+        preview.value = true
+        restore.emulateSavedInstanceStateRestore()
+        rule.runOnIdle {
+            assertNull(host.value)
+            assertFalse(selection.active)
+            preview.value = false
+        }
+        rule.runOnIdle {
+            assertSame(selection, host.value)
+            assertEquals(listOf(all[499]), selection.ordered())
+        }
+    }
 }

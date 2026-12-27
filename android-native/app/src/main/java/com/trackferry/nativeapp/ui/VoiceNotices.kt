@@ -173,7 +173,7 @@ internal fun HomeNotices(notices: List<HomeNotice>, onGo: (NoticeGo) -> Unit, on
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
-                                .width(layout.sheetCloseDp)
+                                .width(layout.folderTouchDp)
                                 .heightIn(min = layout.chipHeightDp)
                                 .semantics { contentDescription = "关闭提示" }
                                 .clickable(role = Role.Button, onClick = onDismiss),

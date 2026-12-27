@@ -1181,7 +1181,9 @@ func (c *countWriter) Write(p []byte) (int, error) {
 func libraryStreams(lib *library.Library, streams *stream.Server, fn *feiniu.Manager, log *slog.Logger) {
 	lib.CueCache = &feiniu.CueCache{Manager: fn, MP3: streams.MP3}
 	fn.IndexedCue = lib.IsCue
+	fn.IndexedSingle = lib.IsFeiniuSingle
 	streams.Media = lib.Media
+	streams.OriginalOnly = lib.OriginalOnly
 	for _, srv := range lib.Servers {
 		streams.RemotePrefixes = append(streams.RemotePrefixes, srv.Prefix())
 	}
@@ -1198,7 +1200,7 @@ func libraryStreams(lib *library.Library, streams *stream.Server, fn *feiniu.Man
 			if t.Cue != nil {
 				continue
 			}
-			if srv := lib.ServerOf(t.Path); srv != nil && t.GUID != "" && srv.Ready() {
+			if srv := lib.ServerOf(t.Path); srv != nil && t.Remote() && srv.Ready() {
 				out = append(out, copyAt{srv, t})
 			}
 		}
@@ -1212,12 +1214,13 @@ func libraryStreams(lib *library.Library, streams *stream.Server, fn *feiniu.Man
 		format := all[0].t.Format
 		all = slices.DeleteFunc(all, func(c copyAt) bool { return c.t.Format != format })
 		ext := format
-		if ext == "alac" {
+		// Preserve ALAC for the local lossless-to-MP3 decision.
+		if ext == "alac" && !lib.OriginalOnly(rel) {
 			ext = "m4a"
 		}
 		return func(ctx context.Context, rng string) (resp *http.Response, err error) {
 			for i, c := range all {
-				if resp, err = c.srv.Open(ctx, c.t.GUID, rng); err == nil || ctx.Err() != nil {
+				if resp, err = c.srv.Open(ctx, c.t.AudioGUID(), rng); err == nil || ctx.Err() != nil {
 					if err == nil && i > 0 {
 						log.Info("曲库　换一份放", "歌", c.t.Title, "从", c.srv.Name())
 					}
@@ -1234,6 +1237,10 @@ func libraryStreams(lib *library.Library, streams *stream.Server, fn *feiniu.Man
 		}
 		var err error
 		for _, c := range all {
+			if c.t.GUID == "" {
+				err = feiniu.ErrCue
+				continue
+			}
 			cw := &countWriter{w: w}
 			var short time.Duration
 			short, err = c.srv.MP3(ctx, c.t.GUID, kbps, c.t.SampleRate, cw)

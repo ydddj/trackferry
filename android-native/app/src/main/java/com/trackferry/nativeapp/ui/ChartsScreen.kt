@@ -456,7 +456,7 @@ fun ChartsScreen(
                         platforms.forEachIndexed { idx, spec ->
                             val selected = spec.key == activePlatform.key
                             val labelColor by animateColorAsState(
-                                targetValue = if (selected) palette.inkBright else palette.ink3,
+                                targetValue = if (selected) palette.inkBright else palette.ink2,
                                 animationSpec = tween(180),
                                 label = "ChartPlatText",
                             )
@@ -895,17 +895,22 @@ fun ChartsScreen(
                                             .padding(vertical = DesignTokens.Layout.folderIndentDp),
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
-                                        if (rowPlayback.waiting == rowKey) PlaybackSpinner() else Text(
-                                            text = rankText,
-                                            color = rankColor,
-                                            style = TextStyle(
-                                                fontSize = if (item.rank <= 3) DesignTokens.TypeSize.body else DesignTokens.TypeSize.caption,
-                                                fontFeatureSettings = "tnum",
-                                            ),
-                                            maxLines = 1,
-                                            softWrap = false,
-                                            modifier = Modifier.widthIn(min = DesignTokens.Layout.space5xlDp),
-                                        )
+                                        // 保留实际名次的宽度，三位数和大字号下切到等待也不推挤封面。
+                                        val waiting = rowPlayback.waiting == rowKey
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Text(
+                                                text = rankText,
+                                                color = if (waiting) Color.Transparent else rankColor,
+                                                style = TextStyle(
+                                                    fontSize = if (item.rank <= 3) DesignTokens.TypeSize.body else DesignTokens.TypeSize.caption,
+                                                    fontFeatureSettings = "tnum",
+                                                ),
+                                                maxLines = 1,
+                                                softWrap = false,
+                                                modifier = Modifier.widthIn(min = DesignTokens.Layout.space5xlDp),
+                                            )
+                                            if (waiting) PlaybackSpinner()
+                                        }
                                         Spacer(Modifier.width(DesignTokens.Layout.spaceLgDp))
                                         Box(Modifier.alpha(faded), contentAlignment = Alignment.Center) {
                                             CoverArtwork(
@@ -940,7 +945,7 @@ fun ChartsScreen(
                                             )
                                             Text(
                                                 text = item.track.artist.ifBlank { "没有歌手信息" },
-                                                color = palette.ink3,
+                                                color = palette.ink2,
                                                 fontSize = DesignTokens.TypeSize.folderBody,
                                                 lineHeight = DesignTokens.TypeSize.folderBody * 1.6f,
                                                 maxLines = 1,
@@ -983,12 +988,12 @@ fun ChartsScreen(
                                         Box(
                                             modifier = Modifier
                                                 .offset(x = DesignTokens.Layout.spaceSmDp)
-                                                .size(DesignTokens.Layout.sheetCloseDp)
+                                                .size(DesignTokens.Layout.nowBarCoverSizeDp)
                                                 .clip(CircleShape)
-                                                .clickable(onClick = menu),
+                                                .iconButton("${item.track.title}，更多操作", onClick = menu),
                                             contentAlignment = Alignment.Center,
                                         ) {
-                                            TfVectorIcon(icon = TfIcon.MoreDots, tint = palette.ink2, size = DesignTokens.Layout.gutterDp)
+                                            TfVectorIcon(icon = TfIcon.MoreDots, tint = palette.ink3, size = DesignTokens.Layout.deviceIconDp)
                                         }
                                     }
                                     if (idx < visibleItems.lastIndex) {
@@ -1043,7 +1048,7 @@ private fun ChartUnderlineFilterTab(
 ) {
     val palette = LocalPalette.current
     val textColor by animateColorAsState(
-        targetValue = if (selected) palette.inkBright else palette.ink3,
+        targetValue = if (selected) palette.inkBright else palette.ink2,
         animationSpec = tween(180),
         label = "BoardFilterText",
     )
@@ -1156,7 +1161,7 @@ private fun ChartTabs(boards: List<ChartBoard>, hits: List<Int>, selectedIdx: In
             boards.forEachIndexed { idx, board ->
                 val selected = idx == selectedIdx
                 val tabColor by animateColorAsState(
-                    targetValue = if (selected) palette.inkBright else palette.ink.copy(alpha = 0.42f),
+                    targetValue = if (selected) palette.inkBright else palette.ink2,
                     animationSpec = tween(200),
                     label = "ChartTabColor",
                 )
@@ -1168,6 +1173,7 @@ private fun ChartTabs(boards: List<ChartBoard>, hits: List<Int>, selectedIdx: In
                 val line = palette.stone
                 Row(
                     modifier = Modifier
+                        .heightIn(min = DesignTokens.Layout.chipHeightDp)
                         .clip(RoundedCornerShape(DesignTokens.Layout.spaceXlDp))
                         .clickable { onSelect(idx) }
                         .drawBehind {

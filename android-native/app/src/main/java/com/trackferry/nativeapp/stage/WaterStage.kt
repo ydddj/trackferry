@@ -1,5 +1,6 @@
 package com.trackferry.nativeapp.stage
 
+import android.animation.ValueAnimator
 import android.graphics.Bitmap
 import android.graphics.BitmapShader
 import android.graphics.RuntimeShader
@@ -365,6 +366,8 @@ fun WaterStageBackground(
     val context = LocalContext.current
     val token = LocalCoverAuthToken.current
     val useAgsl = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && performanceTier != PerformanceTier.Low
+    // 关动画时仍按同一着色器画静帧，保留封面色和水线。
+    val moving = useAgsl && ValueAnimator.areAnimatorsEnabled()
     val routeKind = (context.applicationContext as? TrackFerryApp)?.routeStatus?.collectAsState()?.value?.kind
     var fields by remember { mutableStateOf((WaterFields.ready(picture) ?: PlainWater).let { WaterFieldPair(it, it) }) }
     // 换图时过渡一次，同网页 1.7 秒；之后不再要帧
@@ -375,8 +378,8 @@ fun WaterStageBackground(
     }
     val latestPicture by rememberUpdatedState(picture)
     val latestToken by rememberUpdatedState(token)
-    LaunchedEffect(context, useAgsl) {
-        if (!useAgsl) mix.snapTo(1f)
+    LaunchedEffect(context, moving) {
+        if (!moving) mix.snapTo(1f)
         var shownKey: String? = null
         var shownToken: String? = null
         // 同网页 water.ts：过渡没结束时只记下最新的那张，等这次过渡完再切，不硬跳
@@ -394,7 +397,7 @@ fun WaterStageBackground(
                 return@collect
             }
             val first = fields.to === PlainWater
-            if (!first && useAgsl) {
+            if (!first && moving) {
                 mix.snapTo(0f)
                 fields = WaterFieldPair(fields.to, next)
                 mix.animateTo(1f, tween(1700, easing = LinearEasing))
@@ -416,10 +419,10 @@ fun WaterStageBackground(
     val lineAt = { height: Float -> waterlineAt(height, raft.value, awayness.value) }
     val ferrying = hasSong && !away
     var elapsedSec by remember { mutableFloatStateOf(0f) }
-    val ripples = remember { mutableStateListOf<RipplePoint>() }
+    val ripples = remember(moving) { mutableStateListOf<RipplePoint>() }
 
-    LaunchedEffect(isActive, performanceTier, useAgsl) {
-        if (!isActive || !useAgsl || performanceTier.waterFps <= 0) return@LaunchedEffect
+    LaunchedEffect(isActive, performanceTier, moving) {
+        if (!isActive || !moving || performanceTier.waterFps <= 0) return@LaunchedEffect
         val minFrameNanos = 1_000_000_000L / performanceTier.waterFps.coerceAtLeast(15)
         var lastNanos = 0L
         while (true) {
@@ -435,7 +438,7 @@ fun WaterStageBackground(
         }
     }
 
-    val tapModifier = if (enableRippleTap && useAgsl) {
+    val tapModifier = if (enableRippleTap && moving) {
         Modifier.pointerInput(Unit) {
             detectTapGestures { offset ->
                 if (ripples.size >= 3) ripples.removeAt(0)

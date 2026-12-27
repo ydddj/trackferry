@@ -18,7 +18,7 @@ const twinGap = 3000
 // sourceOf names where a song comes from: a server's kind, or "files"; "" when no known
 // server's (kept before paths named their server).
 func (l *Library) sourceOf(t store.TrackRow) string {
-	if t.GUID == "" {
+	if !t.Remote() {
 		return SourceFiles
 	}
 	if srv := l.ServerOf(t.Path); srv != nil {

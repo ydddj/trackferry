@@ -268,7 +268,7 @@ func newMVMatcher(x *index, vs []store.VideoRow) *mvMatcher {
 		return m
 	}
 	add := func(i int, t store.TrackRow) {
-		if t.GUID != "" {
+		if t.Remote() {
 			return
 		}
 		if f := m.beside[path.Dir(displayPath(t))]; f != nil {

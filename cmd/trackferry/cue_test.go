@@ -24,6 +24,7 @@ type twinServer struct {
 	library.Server
 	kind, prefix       string
 	opens, conversions int
+	opened             string
 }
 
 func (s *twinServer) Kind() string   { return s.kind }
@@ -31,7 +32,8 @@ func (s *twinServer) Name() string   { return s.kind }
 func (s *twinServer) Prefix() string { return s.prefix }
 func (s *twinServer) Ready() bool    { return true }
 func (s *twinServer) Linked() bool   { return true }
-func (s *twinServer) Open(context.Context, string, string) (*http.Response, error) {
+func (s *twinServer) Open(_ context.Context, guid, _ string) (*http.Response, error) {
+	s.opened = guid
 	s.opens++
 	return nil, io.ErrUnexpectedEOF
 }
@@ -129,5 +131,46 @@ func TestCastCueAndOrdinaryTwin(t *testing.T) {
 	}
 	if nd.opens != 1 || nd.conversions != 1 || fn.opens != 0 || fn.conversions != 0 {
 		t.Fatal(nd, fn)
+	}
+}
+
+func TestFeiniuFileStreamFallback(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "library.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.SetSetting(ctx, library.SettingOrder, "navidrome,feiniu"); err != nil {
+		t.Fatal(err)
+	}
+	other := store.TrackRow{GUID: "n1", Path: "nd:n1", Title: "秋水", Artist: "山雀", DurationMS: 210000, Format: "flac"}
+	file := other
+	file.GUID, file.StreamGUID, file.Path = "", "g1", "fn:file:autumn"
+	if err := st.SaveTracks(ctx, 1, []store.TrackRow{other, file}, nil); err != nil {
+		t.Fatal(err)
+	}
+	fn := &twinServer{kind: "feiniu", prefix: "fn:"}
+	nd := &twinServer{kind: "navidrome", prefix: "nd:"}
+	lib := library.New(t.TempDir(), st, slog.Default())
+	lib.Servers = []library.Server{fn, nd}
+	streams := stream.New("http://music.example.com", t.TempDir())
+	libraryStreams(lib, streams, &feiniu.Manager{}, slog.Default())
+	if err := lib.Load(ctx); err != nil || lib.Size() != 1 {
+		t.Fatal(err, lib.Size())
+	}
+	primary, _ := lib.ByPath(other.Path)
+	if _, ok := lib.CopyOn(primary.ID, library.KindFeiniu); ok {
+		t.Fatal("unexpected writable copy")
+	}
+	open, _ := streams.Remote(primary.Path)
+	if open == nil {
+		t.Fatal("no audio")
+	}
+	if _, err := open(ctx, ""); err == nil || nd.opened != "n1" || fn.opened != "g1" {
+		t.Fatal(err, nd, fn)
+	}
+	if err := streams.Transcode(ctx, primary.Path, 192, io.Discard); err == nil || fn.conversions != 0 || nd.conversions != 1 {
+		t.Fatal(err, nd, fn)
 	}
 }

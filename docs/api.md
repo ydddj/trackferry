@@ -120,11 +120,15 @@
 
 ## 曲库与音源
 
+目录树、目录详情和整份返回的大列表支持按请求头 `Accept-Encoding: gzip` 压缩，并返回 `Vary: Accept-Encoding`。大目录首批歌曲写完就刷新压缩流和 HTTP 响应。后续每写完一块数据，服务端重新计写入超时。默认期限为 30 秒。
+
 音乐文件夹的 CUE 单曲使用普通曲目的接口和鉴权。原音质、时长、长度、Range 和 media_version 对应独立单曲。配置转码时只将这首的音频送入已有转码器。扫描报告在 skipped_by 和 skipped_some 说明未分轨的原因和示例。
 
-飞牛 CUE 分轨沿用现有曲目编号、鉴权和取流地址。同步报告的可选字段 `cue_pending` 表示待核验首数，多来源时飞牛的明细在 `parts`。核验失败的原因和例子仍在 `skipped_by`、`skipped_some`。
+飞牛 CUE 分轨和 DTS 歌曲沿用现有曲目编号、鉴权和取流地址。同步报告的可选字段 `cue_pending` 表示待核验首数，多来源时飞牛的明细在 `parts`。核验失败的原因和例子仍在 `skipped_by`、`skipped_some`。
 
-`/api/tech` 和 `/api/versions` 的音质信息中，`cue: true` 表示飞牛分轨，`from` 描述整轨，`missing_tail_ms` 只在缺尾时给出。曲库同步的大小和时长按实际单曲计算。网页、电视、音箱和原生客户端的播放与下载都返回同一份 MP3 320k，忽略其他有效音质档位。原生曲目的 `media_version` 与文件的 ETag 对应，Range 相对单曲开头计算。取不到完整单曲时返回 502。
+`/api/tech` 和 `/api/versions` 的音质信息中，`cue: true` 表示飞牛分轨，`dts: true` 表示飞牛转码的 DTS 歌曲，`from` 描述原文件，`missing_tail_ms` 只在缺尾时给出。曲库同步的大小和时长按实际单曲计算。网页、电视、音箱和原生客户端的播放与下载都返回同一份 MP3 320k，忽略其他有效音质档位。原生曲目的 `media_version` 与文件的 ETag 对应，Range 相对单曲开头计算。取不到完整单曲时返回 502。
+
+从残留 CUE 找回的单曲按完整文件播放。省流转码由本机 ffmpeg 完成。没有 ffmpeg 时，网页的 `/api/tech` 返回可选字段 `original_only: true`，表示只能播放原文件，无需轮询转码结果。
 
 | 接口 | 说明 |
 | --- | --- |
@@ -150,7 +154,7 @@
 | `GET·PUT /api/library/tracks/{id}/lyrics` | 管理员和家庭成员都可用 PUT `{"offset_ms":500}` 保存曲库歌曲的偏移，正数表示提前。纯听模式下，家庭成员在网页上的调整只存本机 |
 | `GET /api/library/tracks/{id}/lyrics/candidates?q=` · `PUT /api/library/tracks/{id}/lyrics/choice` | 换歌词：列出曲库自带和各平台的候选，`q` 为自己写的搜索词；选定一份，`mode` 为 `auto`、`builtin` 或 `online` |
 | `GET /api/online/lyrics/candidates?key=&q=` · `PUT /api/online/lyrics/choice` `{"key":"","source":"","lyrics":""}` | 在线歌的同样两步 |
-| `GET /api/library/folders/tree` · `GET /api/library/folders/{id}?sort=&child_sort=&only=direct\|recursive` | 文件夹树；一个文件夹的子目录、歌曲、播放规则和续播位置。树带 `?summary=1` 只回开关和可用状态 |
+| `GET /api/library/folders/tree` · `GET /api/library/folders/{id}?sort=&child_sort=&only=direct\|recursive` | 文件夹树；一个文件夹的子目录、歌曲、播放规则和续播位置。树带 `?summary=1` 只回开关和可用状态。大目录的歌曲按同一份曲库快照分批写入一个 JSON 响应。客户端可以先展示已读的行，读完整份响应后再把它用作播放列表。 |
 | `PUT /api/library/folders/setting` `{"enabled":true}` · `PUT /api/library/folder/dir` `{"dir":"","move":false}` | 文件夹视图开关；换音乐文件夹的路径，`dir` 为空恢复默认，`move` 表示整体搬迁、保留原来的收藏和规则（都要管理员） |
 | `POST /api/library/folder/extra` `{"dir":"/vol2/1000/Live"}` · `DELETE /api/library/folder/extra/{name}` | 在主文件夹之外再加一个音乐文件夹，或移出曲库（不动文件）。它在曲库里是一个叫 `name` 的顶层文件夹；移除后再加回来还用原名，除非主文件夹里已经有了同名的目录。收藏、歌单和规则认的是文件夹本身，不受名字影响。和已有的文件夹相同或互相包含时回 400（管理员） |
 | `GET /api/library/folder/browse?dir=` | 选文件夹时列出 `dir` 里的子文件夹，只有名字，不列系统目录；不带 `dir` 时给出起点，飞牛另有 `authorized`（已授权的目录）（管理员） |

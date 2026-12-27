@@ -349,3 +349,33 @@ func TestFeiniuMarkCueClearsWhenNoLongerCue(t *testing.T) {
 	}
 	resp.Body.Close()
 }
+
+func TestStandaloneDTSVerifiedMP3(t *testing.T) {
+	// ~305 seconds at 44.1 kHz. The converter emits synthetic MPEG frames.
+	f := &converter{rate: 44100, pieces: slices.Repeat([]int{77}, 151)}
+	f.pieces = append(f.pieces, 49)
+	c, src := testCueCache(t, f, 305000)
+	c.MP3 = stream.NewMP3("unused", t.TempDir(), 32<<20)
+	src.DTS, src.Format = true, "wav"
+	m := c.Manager
+	song := Song{GUID: "record"}
+	song.Audio.Path, song.Audio.Codec = "河岛.wav", "dts"
+	m.markCue(m.cl, []Song{song})
+	ctx := t.Context()
+	if _, err := m.Open(ctx, song.GUID, "bytes=0-5"); !errors.Is(err, ErrCue) {
+		t.Fatal(err)
+	}
+	if _, err := m.Lyrics(ctx, song.GUID); err != nil {
+		t.Fatal(err)
+	}
+	cue, size, result, err := c.Verify(ctx, song.GUID, src)
+	if err != nil || result.SampleRate != 44100 || result.MissingTail != 0 || !cue.Source.DTS || size != int64(f.audio.Len()) {
+		t.Fatal(cue, size, result, err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	output := f.started["output"].(map[string]any)
+	if output["bitrate"] != float64(320) || output["channel"] != float64(2) || output["codec"] != "mp3" || f.originals != 0 {
+		t.Fatal(f.started, f.originals)
+	}
+}

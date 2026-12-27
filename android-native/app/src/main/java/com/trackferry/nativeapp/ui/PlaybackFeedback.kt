@@ -32,6 +32,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -45,6 +47,10 @@ import com.trackferry.nativeapp.model.PlaybackSnapshot
 import com.trackferry.nativeapp.network.LiveSnapshot
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+
+/** 纯图标按钮没有可供读屏的文字。保留原按钮的尺寸、裁切和按压反馈。 */
+internal fun Modifier.iconButton(label: String, enabled: Boolean = true, onClick: () -> Unit) =
+    semantics { contentDescription = label }.clickable(enabled = enabled, role = Role.Button, onClick = onClick)
 
 internal fun PlaybackSnapshot.canSkipFromBar() = outputTargetId != "local" || queue.size >= 2
 
@@ -120,11 +126,11 @@ internal fun rememberEntryPlayback(page: String, playback: StateFlow<PlaybackSna
     }
 
 @Composable
-internal fun PlaybackSpinner() {
+internal fun PlaybackSpinner(color: Color = LocalPalette.current.stone) {
     CircularProgressIndicator(
         modifier = Modifier.size(DesignTokens.Layout.controlSecondaryIconDp),
         strokeWidth = DesignTokens.Layout.space2xsDp,
-        color = LocalPalette.current.stone,
+        color = color,
     )
 }
 

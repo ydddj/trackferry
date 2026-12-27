@@ -69,6 +69,7 @@ node design/posters/readme/build.mjs --out /tmp/readme-cards
 | 文字、链接、顺序、截图裁切范围、文档入口、图集截图 | `page.mjs` |
 | 没有截图的功能怎么排字，结构图 | `panels.mjs` |
 | 配色、图标、按钮 | `kit.mjs` |
+| 最上面的停更告示 | `notice.mjs` |
 | 裁图、收色和压缩 | `shots.mjs` |
 
 - 功能图只裁 `docs/images/` 里现成的脱敏截图。`crop` 是原图坐标，`at` 是显示位置，不到 1.5 倍像素会报错。没有合适截图就在 `panels.mjs` 里排字，不画假界面，不编数字。

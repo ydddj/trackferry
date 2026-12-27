@@ -364,6 +364,11 @@ type Song struct {
 	} `json:"audioSpec"`
 }
 
+// A WAV container can hold DTS instead of PCM.
+func (s Song) DTS() bool {
+	return strings.Contains(strings.ToLower(s.Audio.Codec), "dts") || strings.EqualFold(s.Audio.Format, "dts") || strings.EqualFold(s.Audio.Container, "dts")
+}
+
 type songPage struct {
 	List  []Song `json:"list"`
 	Total int    `json:"total"`

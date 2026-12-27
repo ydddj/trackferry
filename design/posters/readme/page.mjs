@@ -2,6 +2,7 @@
 import { marks } from './marks.mjs'
 import { pal, trio, svg, button, starButton, icon, chevron, box, hair, T, M, W, mid, n } from './kit.mjs'
 import { panels, height, topology } from './panels.mjs'
+import { notice, draw } from './notice.mjs'
 
 const REPO = 'https://github.com/madrays/trackferry'
 const DIR = 'docs/images/readme'
@@ -141,7 +142,7 @@ const words = (c, x, y, room, p, [a, b] = [18, 15]) => {
 const caption = (c, p, m) => { const w = m ? 358 : 824, [b, end] = words(c, m ? 0 : 4, 32, m ? 350 : 800, p); return [w, end + (m ? 30 : 36), b, m ? 412 : w] }
 
 export function images() {
-  const f = {}
+  const f = trio('notice', notice.title, draw)
   for (const [id, name, , to] of nav) Object.assign(f, trio('nav-' + id, `${name}：${to}`, (p, m) => {
     const opt = m ? { main: id === 'start', top: 8, w: 164, fs: 16, p } : { main: id === 'start', p }
     return id === 'star' ? starButton(name, opt) : button(name, id, opt)
@@ -298,6 +299,7 @@ export function blocks() {
   const say = ([line, ...ids]) => center(line) + '\n\n' + btn(ids)
   return {
     'README.md': {
+      notice: center(link(notice.to, pic('notice', notice.alt))),
       hero: hero(),
       ...Object.fromEntries(Object.entries(captions).map(([k, v]) => ['cap-' + k, say(v)])),
       ...Object.fromEntries(features.map(g => [g.id, center(g.cards.map(card).join(''))])),

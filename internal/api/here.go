@@ -149,6 +149,9 @@ func (s *Server) smaller(t store.TrackRow, kbps int) bool {
 	if t.Cue != nil && t.Cue.Local == nil || !stream.Rate(kbps) {
 		return false
 	}
+	if s.Library != nil && s.Library.OriginalOnly(t.Path) && (s.Stream == nil || !s.Stream.FFmpeg()) {
+		return false
+	}
 	if lossless[t.Format] || stream.Lossless(filepath.Ext(t.Path)) {
 		return true
 	}
@@ -192,5 +195,5 @@ func (s *Server) hereList(w http.ResponseWriter, r *http.Request) {
 	}
 	key, rules := s.playlistScope(r, q.Get("source"), q.Get("id"), q.Get("only"))
 	resume := s.resumeOf(r.Context(), key, rules, songs)
-	writeJSON(w, http.StatusOK, map[string]any{"list": list, "songs": out, "playlist_id": key, "listening": rules, "resume": resume})
+	writeListJSON(w, r, len(out), map[string]any{"list": list, "songs": out, "playlist_id": key, "listening": rules, "resume": resume})
 }

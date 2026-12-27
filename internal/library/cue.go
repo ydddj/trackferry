@@ -26,11 +26,32 @@ type CueCache interface {
 
 // Older clients display unfamiliar reasons verbatim.
 const (
-	cueNoDuration  = "CUE 分轨缺少有效时长，请在飞牛重新扫描"
-	cueBadStart    = "CUE 分轨起点无效，请核对整轨文件"
-	cueBadLength   = "CUE 分轨时长不符，请核对整轨文件"
+	cueNoDuration  = "飞牛没有给出这首歌的时长，请在飞牛音乐里重新扫描后再同步"
+	cueBadStart    = "飞牛无法从这首歌的起点开始转码，请检查 CUE 起点是否超出音频结尾，再让飞牛重新扫描"
+	cueBadLength   = "飞牛转出的单曲与标注时长不符，请检查 CUE 和音频是否配套，再让飞牛重新扫描"
 	cueUnavailable = "飞牛未能提供完整的 CUE 单曲，下次同步重试"
+	dtsNoDuration  = "飞牛没有给出这首 DTS 歌曲的时长，请在飞牛音乐里重新扫描后再同步"
+	dtsBadLength   = "DTS 转成 MP3 后时长不符，请检查原文件是否完整，再让飞牛重新扫描"
+	dtsUnavailable = "飞牛未能把 DTS 歌曲转成可播放的 MP3，下次同步重试"
 )
+
+func unavailableReason(t store.TrackRow) string {
+	if t.Cue.Source.DTS {
+		return dtsUnavailable
+	}
+	return cueUnavailable
+}
+
+// Older databases store the text shown at the time of rejection.
+func currentCueReason(reason string) string {
+	switch reason {
+	case "CUE 分轨起点无效，请核对整轨文件":
+		return cueBadStart
+	case "CUE 分轨时长不符，请核对整轨文件":
+		return cueBadLength
+	}
+	return reason
+}
 
 // Include the same listing fields as a verified cache hit. A repair, a new
 // import or a different account must not inherit the earlier failure.
@@ -72,7 +93,7 @@ func (l *Library) runCues(ctx context.Context) {
 				batch.pending = pending
 			}
 			if err := l.verifyCues(ctx, batch); err != nil && ctx.Err() == nil {
-				l.log.Warn("曲库　飞牛分轨验证中断，下一次同步继续", "原因", err)
+				l.log.Warn("曲库　飞牛转码验证中断，下一次同步继续", "原因", err)
 			}
 			pending, generation = batch.pending, batch.generation
 		}
@@ -95,7 +116,7 @@ func (l *Library) verifyCues(ctx context.Context, b *cueBatch) error {
 	// from the new listing. Transient failures always get a fresh attempt.
 	prior := make(map[string]cueCheck, len(b.pending))
 	for _, c := range b.pending {
-		if c.why != cueUnavailable {
+		if c.why != unavailableReason(c.track) {
 			prior[c.track.GUID] = c
 		}
 	}
@@ -138,6 +159,11 @@ func (l *Library) verifyCues(ctx context.Context, b *cueBatch) error {
 		switch {
 		case ctx.Err() != nil:
 			return ctx.Err()
+		case t.Cue.Source.DTS && errors.Is(err, feiniu.ErrCueLength):
+			why = dtsBadLength
+		case t.Cue.Source.DTS && err != nil:
+			// 8192 on an ordinary file says nothing about a CUE cut point.
+			why = dtsUnavailable
 		case errors.Is(err, feiniu.ErrCueStart):
 			why = cueBadStart
 		case errors.Is(err, feiniu.ErrCueLength):
@@ -174,7 +200,7 @@ func (l *Library) publishCues(ctx context.Context, b *cueBatch) error {
 	for _, c := range checks {
 		if c.why == "" {
 			good = append(good, c.track)
-		} else if c.why != cueUnavailable {
+		} else if c.why != unavailableReason(c.track) {
 			rejected[cueFingerprint(c.track)] = c.why
 			if c.track.ID != 0 {
 				gone = append(gone, c.track.ID)
@@ -265,6 +291,10 @@ func (l *Library) cueAt(rel string) (store.TrackRow, bool) {
 }
 
 func (l *Library) IsCue(guid string) bool {
+	x := l.index()
+	if _, cut := x.feiniu.refs[RemotePrefix+guid]; cut {
+		return x.feiniu.singles[guid] == ""
+	}
 	_, ok := l.cueAt(RemotePrefix + guid)
 	return ok
 }

@@ -156,7 +156,7 @@ internal fun MvTag(track: Track?, modifier: Modifier = Modifier, big: Boolean = 
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
     ) {
-        val size = if (big) DesignTokens.TypeSize.folderSmall else DesignTokens.TypeSize.tag
+        val size = if (big) DesignTokens.TypeSize.folderSmall else DesignTokens.TypeSize.folderMicro
         Text(text = "MV", color = palette.ink2, fontSize = size, lineHeight = size, fontWeight = FontWeight.SemiBold, maxLines = 1)
         TfVectorIcon(icon = TfIcon.Play, tint = palette.ink2, size = if (big) layout.spaceXlDp else layout.spaceLgDp)
     }

@@ -535,7 +535,7 @@ func TestLocalCueFLACCreditedTitleOpens(t *testing.T) {
 }
 
 // 2. 连续微调起点（[0,100,200,300] -> [0,110,200,300] -> [0,90,100,200]）不得产出重复虚拟路径；
-// 冲突时，起点真正等于该路径的那首优先使用它。
+// 补入的歌不能因为起点碰巧与旧路径相同就接管别人的引用。
 func TestLocalCueNoDuplicateVirtualPaths(t *testing.T) {
 	makeSheet := func(t1, t2, t3, t4 string) []byte {
 		return []byte(fmt.Sprintf(
@@ -553,8 +553,8 @@ func TestLocalCueNoDuplicateVirtualPaths(t *testing.T) {
 	put(t, d, "A/disc.cue", makeSheet("00:00:00", "00:01:10", "00:02:00", "00:03:00"))
 	scan(t, l, 4)
 
-	// 第三轮改为 [00:00:00, 00:00:65, 00:01:00, 00:02:00]：第 3 首真实起点就是 00:01:00（8000 采样），
-	// 第 2 首不得再沿用 @8000.wav 造成与第 3 首冲突覆盖。
+	oldTwo, oldThree := l.index().rows[1], l.index().rows[2]
+	// 第三轮第 3 首占用第 2 首的旧切点。第 4 首仍从原第 3 首的真实起点开始。
 	put(t, d, "A/disc.cue", makeSheet("00:00:00", "00:00:65", "00:01:00", "00:02:00"))
 	scan(t, l, 4)
 
@@ -563,18 +563,23 @@ func TestLocalCueNoDuplicateVirtualPaths(t *testing.T) {
 		t.Fatalf("expected 4 tracks without overwrite, got %d: %+v", len(rows), rows)
 	}
 	seen := map[string]bool{}
-	var thirdPath string
+	var third, fourth store.TrackRow
 	for _, r := range rows {
 		if seen[r.Path] {
 			t.Fatalf("duplicate virtual path %q", r.Path)
 		}
 		seen[r.Path] = true
 		if r.TrackNo == 3 {
-			thirdPath = r.Path
+			third = r
+		} else if r.TrackNo == 4 {
+			fourth = r
 		}
 	}
-	if !strings.HasSuffix(thirdPath, "/8000.wav") {
-		t.Fatalf("track 3 with actual start 8000 should own /8000.wav, got %q", thirdPath)
+	if third.Path == oldTwo.Path || third.ID == oldTwo.ID || third.Cue.Local.Start != 8000 {
+		t.Fatalf("new track inherited a corrected cut: %+v", third)
+	}
+	if fourth.Path != oldThree.Path || fourth.ID != oldThree.ID {
+		t.Fatalf("unchanged start lost identity: %+v", fourth)
 	}
 }
 
@@ -929,4 +934,83 @@ func TestLocalCueFavoritesExpandReversedOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	check()
+}
+
+func TestLocalCueVacatedPath(t *testing.T) {
+	for _, mode := range []string{"new", "whole first", "move", "return", "rerip"} {
+		t.Run(mode, func(t *testing.T) {
+			l, d := newLib(t, map[string][]byte{"other/anchor.mp3": id3("路标", "林原")})
+			album := func(folder, title string, seed byte) {
+				audio := wave(3)
+				audio[80] = seed
+				put(t, d, folder+"/disc.wav", audio)
+				put(t, d, folder+"/disc.cue", []byte(strings.ReplaceAll(sheet, "日出", title)))
+			}
+			first := func(title string) store.TrackRow {
+				t.Helper()
+				for _, r := range l.index().rows {
+					if r.Title == title {
+						return r
+					}
+				}
+				t.Fatal(title)
+				return store.TrackRow{}
+			}
+			album("CD1", "晨星", 1)
+			count := 3
+			if mode == "move" {
+				album("CD2", "山雨", 2)
+				count += 2
+			}
+			scan(t, l, count)
+			old := first("晨星")
+			var moved store.TrackRow
+			if mode == "move" {
+				moved = first("山雨")
+			}
+			if mode != "rerip" {
+				if err := os.RemoveAll(filepath.Join(d, "CD1")); err != nil {
+					t.Fatal(err)
+				}
+				scan(t, l, count-2)
+			}
+			switch mode {
+			case "move":
+				if err := os.Rename(filepath.Join(d, "CD2"), filepath.Join(d, "CD1")); err != nil {
+					t.Fatal(err)
+				}
+			case "whole first":
+				audio := wave(3)
+				audio[80] = 2
+				put(t, d, "CD1/disc.wav", audio)
+				scan(t, l, 2)
+				fallthrough
+			case "new":
+				album("CD1", "山雨", 2)
+			case "return":
+				album("CD1", "晨星", 1)
+			case "rerip":
+				album("CD1", "晨星", 3)
+			}
+			scan(t, l, 3)
+			if mode == "return" || mode == "rerip" {
+				if got := first("晨星"); got.ID != old.ID || got.Path != old.Path {
+					t.Fatal(old, got)
+				}
+				return
+			}
+			got := first("山雨")
+			if _, ok := l.Track(old.ID); ok || got.Path == old.Path {
+				t.Errorf("replacement inherited absent album: %v -> %v", old, got)
+			}
+			if mode == "move" && (got.ID != moved.ID || got.Path != moved.Path) {
+				t.Errorf("moved album lost identity: %v -> %v", moved, got)
+			}
+			album("CD3", "晨星", 1)
+			scan(t, l, 5)
+			if back := first("晨星"); back.ID != old.ID || back.Path != old.Path {
+				t.Fatal(old, back)
+			}
+		})
+	}
 }

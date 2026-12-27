@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"path"
 	"slices"
@@ -51,7 +52,11 @@ func feiniuRows(songs []feiniu.Song) []Row {
 	out := make([]Row, 0, len(songs))
 	for _, s := range songs {
 		t, why := remoteRow(s)
-		out = append(out, Row{Track: t, GUID: s.GUID, FilePath: s.Audio.Path, Skip: why, Name: skippedName(s)})
+		row := Row{Track: t, GUID: s.GUID, FilePath: s.Audio.Path, Skip: why, Name: skippedName(s)}
+		if s.Cue && !s.DTS() {
+			row.cueKey = s.CueFileKey()
+		}
+		out = append(out, row)
 	}
 	return out
 }
@@ -225,11 +230,24 @@ func (l *Library) sync(ctx context.Context, id int64, rep *Report, srv Server, p
 		return err
 	}
 
+	var files map[string]store.FeiniuCueFile
 	var rejected map[string]string
 	if scope != "" {
+		files, err = l.st.FeiniuCueFiles(ctx, scope)
+		if err != nil {
+			return err
+		}
 		rejected, err = l.st.CueRejections(ctx)
 		if err != nil {
 			return err
+		}
+	}
+	// The song of a favourited leftover cut is a favourite too, but the cut may be
+	// listed after it. Its saved heart stays until the listing is complete.
+	hearts, meant := map[string]bool{}, map[string]bool{}
+	for _, f := range files {
+		for _, cut := range f.Tracks {
+			meant[cut.Target] = true
 		}
 	}
 	pager, adaptive := srv.(adaptivePager)
@@ -246,6 +264,8 @@ func (l *Library) sync(ctx context.Context, id int64, rep *Report, srv Server, p
 	seen := make(map[string]bool, len(known))
 	var seenSkipped map[string]bool
 	var boundaryAdded int64
+	var cueRows []Row
+	var fresh [][2]string // path and file of what this scan saved
 
 	abort := func(syncErr error) error {
 		known, seen, seenSkipped = nil, nil, nil
@@ -340,32 +360,28 @@ func (l *Library) sync(ctx context.Context, id int64, rep *Report, srv Server, p
 			if t.Cover == "" && strings.HasPrefix(old.Cover, NetCover) {
 				t.Cover = old.Cover // found online; the server has none
 			}
+			if len(files) > 0 && t.Cue == nil && files[t.FilePath].SongPath != "" {
+				// A rescan without the sheet may assign a different GUID. Wait for
+				// the complete listing before allocating an ID for this file.
+				s.Track = t
+				cueRows = append(cueRows, s)
+				continue
+			}
 			if t.Cue != nil {
 				t.Cue.Source.Scope = scope
-				if old.Cue != nil && old.Cue.Source == t.Cue.Source && old.FilePath == t.FilePath && old.AddedMS == t.AddedMS && l.CueCache != nil && !l.CueCache.NeedsCheck(old.Cue) {
-					t.Cue, t.Size, t.SampleRate, t.DurationMS = old.Cue, old.Size, old.SampleRate, old.DurationMS
-				} else {
-					if l.CueCache == nil {
-						rep.skip(cueUnavailable, t.Title)
-						continue
-					}
-					if len(rejected) > 0 && old.ID == 0 {
-						key := cueFingerprint(t)
-						if reason := rejected[key]; reason != "" {
-							delete(rejected, key)
-							rep.skip(reason, t.Title)
-							continue
-						}
-					}
-					work.part = rep
-					work.tracks = append(work.tracks, t)
-					rep.CuePending++
-					continue
-				}
+				s.Track = t
+				cueRows = append(cueRows, s)
+				continue
+			}
+			if old.Favorite && !t.Favorite && meant[t.Path] {
+				t.Favorite, hearts[t.Path] = true, false
 			}
 			rep.Roots[i].Tracks++
 			if old.ID == 0 || old != t {
 				changed = append(changed, t)
+				if scope != "" {
+					fresh = append(fresh, [2]string{t.Path, t.FilePath})
+				}
 				rep.Added++
 			}
 		}
@@ -517,19 +533,122 @@ func (l *Library) sync(ctx context.Context, id int64, rep *Report, srv Server, p
 		rep.Total = got
 		l.mu.Unlock()
 	}
+	// A completed scan may have displaced a song at a page boundary. Wait for a
+	// second absence if the two passes never met, even with a stable total.
+	uncertain := totalChanged || got == 0 || (!unknown && got != total) ||
+		(!hitLimit && got != raw) || (hitLimit && !passesMet)
+	var changes store.FeiniuCueChanges
+	if uncertain && scope != "" {
+		// A duplicate page can hide a single cut or the entire file, even twice.
+		// Do not change the selected GUID or the eligibility of the remaining cuts.
+		cueRows = slices.DeleteFunc(cueRows, func(r Row) bool { return r.Track.Cue == nil || !r.Track.Cue.Source.DTS })
+		rejected, hearts = nil, nil
+	} else if scope != "" {
+		changes, err = l.resolveCueFiles(ctx, srv, cueRows, files, known, seen, fresh, hearts)
+		if err != nil {
+			return abort(err)
+		}
+	}
+	if scope != "" && l.CueCache.Scope() != scope {
+		return abort(feiniu.ErrNotLinked)
+	}
+	var changed []store.TrackRow
+	var discarded []int64
+	discard := func(p string) {
+		if old, ok := known[p]; ok {
+			discarded = append(discarded, old.ID)
+			delete(known, p)
+		}
+	}
+	for p := range changes.Drop {
+		discard(p)
+	}
+	l.mu.Lock()
+	for _, row := range cueRows {
+		t := row.Track
+		if raw := RemotePrefix + row.GUID; raw != t.Path {
+			discard(raw)
+		}
+		if t.Path == "" {
+			continue
+		}
+		if hearts[t.Path] && t.GUID != "" {
+			t.Favorite = true
+		}
+		delete(hearts, t.Path)
+		old := known[t.Path]
+		t.ID = old.ID
+		if t.Cue != nil && t.DurationMS <= 0 {
+			if t.Cue.Source.DTS {
+				rep.skip(dtsNoDuration, t.Title)
+			} else {
+				rep.skip(cueNoDuration, t.Title)
+			}
+			discard(t.Path)
+			continue
+		}
+		if t.Cue != nil && old.ID != 0 && old.Cue == nil {
+			// Never keep an original playable while its new cuts await verification.
+			discard(t.Path)
+			t.ID = 0
+		}
+		if t.Cue != nil {
+			if old.Cue != nil && old.Cue.Source == t.Cue.Source && old.FilePath == t.FilePath && old.AddedMS == t.AddedMS && l.CueCache != nil && !l.CueCache.NeedsCheck(old.Cue) {
+				t.Cue, t.Size, t.SampleRate, t.DurationMS = old.Cue, old.Size, old.SampleRate, old.DurationMS
+			} else {
+				if l.CueCache == nil {
+					rep.skip(unavailableReason(t), t.Title)
+					continue
+				}
+				if len(rejected) > 0 && old.ID == 0 {
+					key := cueFingerprint(t)
+					if reason := rejected[key]; reason != "" {
+						delete(rejected, key)
+						rep.skip(currentCueReason(reason), t.Title)
+						continue
+					}
+				}
+				work.part = rep
+				work.tracks = append(work.tracks, t)
+				rep.CuePending++
+				continue
+			}
+		}
+		rep.Roots[roots[t.Root]].Tracks++
+		if old.ID == 0 || old != t {
+			changed = append(changed, t)
+			rep.Added++
+		}
+	}
+	l.mu.Unlock()
+	lit, err := l.st.TracksAt(ctx, slices.Collect(maps.Keys(hearts)))
+	if err != nil {
+		return abort(err)
+	}
+	for _, t := range lit {
+		if _, listed := seen[t.Path]; listed && t.GUID != "" && t.Favorite != hearts[t.Path] {
+			t.Favorite = hearts[t.Path]
+			changed = append(changed, t)
+			l.mu.Lock()
+			rep.Added++
+			l.mu.Unlock()
+		}
+	}
+	if err := l.st.SaveFeiniuCues(ctx, id, scope, changes, changed, discarded); err != nil {
+		return abort(err)
+	}
 	l.mu.Lock()
 	for why, n := range rep.SkippedBy {
 		l.log.Info("曲库　"+srv.Name()+"里这些歌没收进来", "原因", skipReason(why), "首数", n, "例如", strings.Join(rep.SkippedSome[why], "；"))
 	}
 	l.mu.Unlock()
-	// A completed scan may have displaced a song at a page boundary. Wait for a
-	// second absence if the two passes never met, even with a stable total.
-	uncertain := totalChanged || got == 0 || (!unknown && got != total) ||
-		(!hitLimit && got != raw) || (hitLimit && !passesMet)
 	missing := make(map[int64]bool)
 	var gone []int64
 	for p, t := range known {
 		if _, ok := seen[p]; ok {
+			continue
+		}
+		if uncertain && scope != "" && (t.Cue != nil && !t.Cue.Source.DTS || files[t.FilePath].SongPath == p) {
 			continue
 		}
 		if uncertain && !previous[t.ID] {
@@ -539,7 +658,7 @@ func (l *Library) sync(ctx context.Context, id int64, rep *Report, srv Server, p
 		gone = append(gone, t.ID)
 	}
 	known, seen, seenSkipped = nil, nil, nil
-	var n int64
+	n := int64(len(discarded))
 	for part := range slices.Chunk(gone, 500) {
 		if err := l.st.DropTracks(ctx, part); err != nil {
 			return err
@@ -553,7 +672,7 @@ func (l *Library) sync(ctx context.Context, id int64, rep *Report, srv Server, p
 	pending[prefix] = missing
 	l.mu.Lock()
 	rep.Removed = n
-	same := rep.Added == 0 && n == 0
+	same := rep.Added == 0 && n == 0 && len(changes.Files) == 0
 	l.mu.Unlock()
 	if same {
 		return nil // the index in memory is this one
@@ -589,6 +708,7 @@ func skippedName(s feiniu.Song) string {
 // remoteRow converts a song; why says what kept it out ("" when it is in): see skipReasons.
 // A song without a title is named after its file, as the music folder does.
 func remoteRow(s feiniu.Song) (store.TrackRow, string) {
+	dts := s.DTS()
 	format := formats[strings.ToLower(path.Ext(s.Audio.Path))]
 	if format == "" {
 		format = formats["."+strings.ToLower(s.Audio.Format)]
@@ -603,12 +723,8 @@ func remoteRow(s feiniu.Song) (store.TrackRow, string) {
 	switch {
 	case s.GUID == "" || title == "":
 		return store.TrackRow{}, "broken"
-	case s.Cue && s.Duration < 1:
-		return store.TrackRow{}, cueNoDuration
-	case !s.Cue && format == "":
+	case !s.Cue && !dts && format == "":
 		return store.TrackRow{}, "format"
-	case !s.Cue && strings.Contains(strings.ToLower(s.Audio.Codec), "dts"):
-		return store.TrackRow{}, "dts"
 	}
 	var as []string
 	for _, a := range s.Artists {
@@ -623,11 +739,11 @@ func remoteRow(s feiniu.Song) (store.TrackRow, string) {
 	if strings.EqualFold(s.Audio.Codec, "alac") {
 		t.Format = "alac"
 	}
-	if s.Cue {
+	if s.Cue || dts {
 		if t.Format == "" {
 			t.Format = strings.ToLower(s.Audio.Format)
 		}
-		t.Cue = &media.Cue{Source: media.CueSource{Format: t.Format, Rate: t.SampleRate, Bits: t.Bits, Size: t.Size, DeclaredMS: t.DurationMS}}
+		t.Cue = &media.Cue{Source: media.CueSource{DTS: dts && !s.Cue, Format: t.Format, Rate: t.SampleRate, Bits: t.Bits, Size: t.Size, DeclaredMS: t.DurationMS}}
 		t.Format, t.Size, t.Bits, t.SampleRate = "mp3", 0, 0, 0
 	}
 	if s.Album != nil {

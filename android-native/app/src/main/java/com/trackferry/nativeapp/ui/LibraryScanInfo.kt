@@ -55,6 +55,7 @@ internal fun LibraryScanInfo(root: JSONObject?, kind: String) {
         lib.optInt("artists").takeIf { lib.has("artists") }?.let { "$it 位歌手" },
         whenMs.takeIf { !running && it > 0 }?.let { "${com.trackferry.nativeapp.core.agoText(it)}同步" },
         row?.optInt("added")?.takeIf { !running && it > 0 }?.let { "新读到 $it 首" },
+        row?.optInt("cue_pending")?.takeIf { kind == "feiniu" && !running && it > 0 }?.let { "正在核对 $it 首需要转码的歌，通过后会自动加入曲库" },
         row?.optInt("skipped")?.takeIf { !running && it > 0 }?.let { if (kind == "files") "跳过 $it 个不支持文件" else "$it 首音箱放不了" }
     ).joinToString(" · "), color = p.ink2, fontSize = T.caption)
     if (roots != null && kind in listOf("feiniu", "files")) for (i in 0 until roots.length()) {
@@ -69,9 +70,9 @@ internal fun LibraryScanInfo(root: JSONObject?, kind: String) {
     for (why in skipped.keys()) {
         val examples = row.optJSONObject("skipped_some")?.optJSONArray(why)
         val reason = when (why) {
-            "cue" -> "CUE 分轨，拆成一首一个文件后再同步"
+            "cue" -> if (kind == "feiniu") "上次同步跳过了 CUE 分轨。再同步一次，飞牛能提供完整单曲的歌会自动加入曲库" else "CUE 分轨，拆成一首一个文件后再同步"
             "format" -> "暂不支持的音频格式"
-            "dts" -> "DTS 编码，音箱放不出声"
+            "dts" -> if (kind == "feiniu") "上次同步跳过了 DTS 歌曲。再同步一次，飞牛能转成完整 MP3 的歌会自动加入曲库" else "DTS 编码，音箱放不出声"
             "broken" -> "缺少文件和歌名，请在来源重新扫描后再同步"
             else -> why
         }

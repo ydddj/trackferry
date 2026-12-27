@@ -26,7 +26,9 @@ import com.trackferry.nativeapp.design.DesignTokens.Layout as L
 import com.trackferry.nativeapp.design.DesignTokens.TypeSize as T
 import com.trackferry.nativeapp.design.LocalPalette
 import com.trackferry.nativeapp.network.AdminApiHelper
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
@@ -51,6 +53,17 @@ internal fun SourceRate(ok: Int, failed: Int) {
         }
         Text("$ok / $total", color = p.ink2, fontSize = T.micro)
     }
+}
+
+private suspend fun decodeLoginImage(bytes: ByteArray) = withContext(Dispatchers.Default) {
+    android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+}
+
+@Composable
+internal fun rememberCaptcha(bytes: ByteArray?): android.graphics.Bitmap? = key(bytes) {
+    produceState<android.graphics.Bitmap?>(null) {
+        if (bytes != null) value = playbackResult { decodeLoginImage(bytes) }.getOrNull()
+    }.value
 }
 
 @Composable
@@ -175,7 +188,7 @@ internal fun XiaomiQr(app: TrackFerryApp?, linked: (JSONObject) -> Unit) {
         value = null
         if (id.isBlank()) return@produceState
         val path = "/api/xiaomi/qr.png?id=" + java.net.URLEncoder.encode(id, "UTF-8") + if (backup) "&backup=1" else ""
-        value = AdminApiHelper.requestBytes(app, "GET", path).getOrNull()?.let { android.graphics.BitmapFactory.decodeByteArray(it, 0, it.size) }
+        value = AdminApiHelper.requestBytes(app, "GET", path).getOrNull()?.let { decodeLoginImage(it) }
         if (value == null) { if (!backup) backup = true else error = "二维码图片加载失败" }
     }
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(L.spaceLgDp)) {

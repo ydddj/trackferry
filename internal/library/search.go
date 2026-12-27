@@ -14,6 +14,7 @@ import (
 
 // index is immutable once built.
 type index struct {
+	feiniu               feiniuCues
 	born                 int64 // tells one built index from another; a copy with other marks keeps it
 	listRoot             string
 	extraScopes          map[string]string // name of each extra folder -> ListRoot of its songs

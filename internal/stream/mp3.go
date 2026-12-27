@@ -748,14 +748,14 @@ func (s *Server) mp3At(ctx context.Context, rel string, kbps int, any, aac bool)
 		if open == nil {
 			return "", errors.New("song is no longer in the library")
 		}
-		if !any && !Lossless(ext) {
+		if !any && !Lossless(ext) && ext != ".alac" {
 			return "", ErrNotLossless
 		}
 		key := variantAs(rel, kbps, aac)
 		if p, ok := s.MP3.Cached(key); ok {
 			return p, nil
 		}
-		if s.Transcode != nil && !aac {
+		if s.Transcode != nil && !aac && (s.OriginalOnly == nil || !s.OriginalOnly(rel)) {
 			// The library server converts its own songs: no ffmpeg needed, and nothing to pull through here.
 			p, err := s.MP3.Make(ctx, key, func(ctx context.Context, tmp string) error {
 				f, err := os.Create(tmp)

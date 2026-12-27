@@ -77,7 +77,7 @@ func (l *Library) logicalPaths(ctx context.Context, rows []store.TrackRow, sourc
 	var aliases map[string]map[string]int
 	changed := false
 	for _, t := range rows {
-		if t.GUID == "" {
+		if !t.Remote() {
 			continue
 		}
 		src := l.sourceOf(t)

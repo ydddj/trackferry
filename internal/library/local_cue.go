@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -164,7 +163,7 @@ func (s *cueScan) unchangedMembers(rel, relDir string, names []string, files map
 	}
 	whole := store.TrackRow{Path: rel, Root: s.root.Name}
 	s.l.scopeLocal(&whole)
-	a, err := s.l.st.CueAsset(s.ctx, whole.ListRoot, rel, "")
+	a, err := s.l.st.CueAsset(s.ctx, whole.ListRoot, rel)
 	if err != nil || a.ID == "" || len(a.Members) != wantTracks {
 		return false
 	}
@@ -380,6 +379,17 @@ func (s *cueScan) folder(dir string, entries []fs.DirEntry) error {
 		if err = s.l.st.PublishCue(s.ctx, s.scan, change); err != nil {
 			return err
 		}
+		// Keep the displaced cuts available across roots of this scan, under
+		// the album rather than the path now occupied by another recording.
+		if old := change.Displaced; old != nil && len(s.previous[rel]) > 0 {
+			s.previous[old.ParkedPath()] = s.previous[rel]
+			delete(s.previous, rel)
+		}
+		// This scan may still come to the place the album left.
+		if from := change.MovedFrom; from != "" {
+			delete(s.previous, from)
+			delete(s.known, from)
+		}
 		if flacIdx != nil && change.Asset != nil {
 			s.l.flacCache.put(flacCacheKey(change.Asset.ID, change.Asset.Size, change.Asset.Modified), flacIdx)
 		}
@@ -431,14 +441,142 @@ func wavKey(f *os.File, w *media.WAV) (string, error) {
 	return fmt.Sprintf("%x", h.Sum(nil)), nil
 }
 
+// audioKey is the fingerprint album would give this file, "" for one that is not
+// a readable WAV or FLAC. Without an MD5 the FLAC frames have to be read through.
+func (s *cueScan) audioKey(rel string) (string, error) {
+	f, err := os.Open(s.l.File(rel))
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	var key string
+	switch strings.ToLower(path.Ext(rel)) {
+	case ".wav":
+		var w *media.WAV
+		if w, err = media.ReadWAV(f, fi.Size()); err == nil {
+			key, err = wavKey(f, w)
+		}
+	case ".flac":
+		var info mediaflac.StreamInfo
+		if info, _, err = mediaflac.ReadInfo(f, fi.Size()); err == nil {
+			if key = flacMD5Key(info); key == "" {
+				var idx *mediaflac.Index
+				if idx, err = mediaflac.BuildIndex(s.ctx, f, fi.Size()); err == nil {
+					key, err = idx.Fingerprint(f)
+				}
+			}
+		}
+	}
+	if err != nil && (s.ctx.Err() != nil || isAudioReadErr(err)) {
+		return "", err
+	}
+	return key, nil
+}
+
+func flacMD5Key(info mediaflac.StreamInfo) string {
+	if !info.HasMD5() || info.TotalSamples <= 0 {
+		return ""
+	}
+	h := sha256.New()
+	fmt.Fprintf(h, "flac-md5/%d/%d/%d/%d/%x", info.SampleRate, info.Channels, info.BitsPerSample, info.TotalSamples, info.MD5)
+	return fmt.Sprintf("%x", h.Sum(nil))
+}
+
+// vacated: this album's audio is no longer at its recorded place. A permission or
+// mount error proves nothing, and a copy still in place is in use.
+func (s *cueScan) vacated(a store.CueAsset) bool {
+	if a.Path == "" {
+		return true
+	}
+	key, err := s.audioKey(a.Path)
+	if err != nil {
+		return errors.Is(err, fs.ErrNotExist)
+	}
+	return key != a.Fingerprint
+}
+
+func (s *cueScan) priorCuts(a store.CueAsset) []store.TrackRow {
+	if a.Path == "" {
+		return s.previous[a.ParkedPath()]
+	}
+	return s.previous[a.Path]
+}
+
+// identify decides which album the audio with this key is; here is the one
+// recorded at its path. The audio comes first: another album known by exactly
+// this key is that album, once it has left its own place. Only audio never seen
+// before may be a new rip of the album here, as long as its songs, or the whole
+// file standing in for them, are still indexed. aside: here must give up its path.
+func (s *cueScan) identify(here store.CueAsset, scope, rel, key string) (a store.CueAsset, aside bool, err error) {
+	if here.ID != "" && here.Fingerprint == key {
+		return here, false, nil
+	}
+	same, err := s.l.st.CueAssetsByAudio(s.ctx, scope, key)
+	if err != nil {
+		return a, false, err
+	}
+	// Copies of one recording differ only in who refers to them. Prefer an album
+	// whose cuts, or the whole file standing in for them, are still listed, then
+	// the most recently parked one (falling back to the oldest when parked in the
+	// same scan), then the oldest former copy.
+	rank := func(c store.CueAsset) int {
+		switch {
+		case len(s.priorCuts(c)) > 0 || c.Path != "" && lentNumber(c, s.known[c.Path].ID):
+			return 2
+		case c.Path == "":
+			return 1
+		default:
+			return 0
+		}
+	}
+	better := func(cand, cur store.CueAsset) bool {
+		if cur.ID == "" {
+			return true
+		}
+		rc, ra := rank(cand), rank(cur)
+		if rc != ra {
+			return rc > ra
+		}
+		return rc == 1 && cand.ParkedScan > cur.ParkedScan
+	}
+	for _, c := range same {
+		if better(c, a) && s.vacated(c) {
+			a = c
+		}
+	}
+	if here.ID == "" || len(same) > 0 {
+		return a, here.ID != "", nil
+	}
+	if len(s.previous[rel]) > 0 || lentNumber(here, s.known[rel].ID) {
+		return here, false, nil
+	}
+	return a, true, nil
+}
+
+// lentNumber: a whole file standing in for this album uses the number of a song.
+func lentNumber(a store.CueAsset, id int64) bool {
+	for _, n := range a.TrackIDs {
+		if id > 0 && n == id {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *cueScan) album(f *os.File, fi fs.FileInfo, rel string, g cue.File, names []string, groups map[string]cue.File) (store.CueChange, *mediaflac.Index, error) {
 	var c store.CueChange
 	whole := store.TrackRow{Path: rel, Root: s.root.Name}
 	s.l.scopeLocal(&whole)
-	a, err := s.l.st.CueAsset(s.ctx, whole.ListRoot, rel, "")
+	here, err := s.l.st.CueAsset(s.ctx, whole.ListRoot, rel)
 	if err != nil {
 		return c, nil, err
 	}
+	var a store.CueAsset
+	var aside bool
 	ext := strings.ToLower(path.Ext(rel))
 	var w *media.WAV
 	var flacIdx *mediaflac.Index
@@ -474,18 +612,10 @@ func (s *cueScan) album(f *os.File, fi fs.FileInfo, rel string, g cue.File, name
 			}
 		}
 		// 若文件未变且已有持久化帧索引（含同目录改 CUE 或带 MD5 的整体挪动目录），直接复用。
-		if a.ID == "" && info.HasMD5() && info.TotalSamples > 0 {
-			h := sha256.New()
-			fmt.Fprintf(h, "flac-md5/%d/%d/%d/%d/%x", info.SampleRate, info.Channels, info.BitsPerSample, info.TotalSamples, info.MD5)
-			md5Key := fmt.Sprintf("%x", h.Sum(nil))
-			moved, err := s.l.st.CueAsset(s.ctx, whole.ListRoot, "", md5Key)
-			if err != nil {
+		a = here
+		if md5Key := flacMD5Key(info); md5Key != "" {
+			if a, _, err = s.identify(here, whole.ListRoot, rel, md5Key); err != nil {
 				return c, nil, err
-			}
-			if moved.ID != "" {
-				if _, err = os.Stat(s.l.File(moved.Path)); errors.Is(err, fs.ErrNotExist) {
-					a = moved
-				}
 			}
 		}
 		if a.ID != "" && a.Size == fi.Size() && a.Modified == fi.ModTime().UnixNano() {
@@ -518,24 +648,46 @@ func (s *cueScan) album(f *os.File, fi fs.FileInfo, rel string, g cue.File, name
 		return c, nil, badAlbum{errors.New("暂不支持该编码")}
 	}
 
-	if a.ID == "" {
-		moved, err := s.l.st.CueAsset(s.ctx, whole.ListRoot, "", key)
-		if err != nil {
-			return c, nil, err
+	if a, aside, err = s.identify(here, whole.ListRoot, rel, key); err != nil {
+		return c, nil, err
+	}
+	prior := s.known[rel]
+	c.Replace = map[string][]store.TrackRow{}
+	var stands []string // where lists may still name this album as a whole
+	if aside {
+		// Lists naming the absent album as a whole go with it. A whole file that
+		// arrived before its sheet is the new album's, so only marked entries move.
+		c.Displaced, c.Vacated = &here, whole.ListPath()
+		c.VacateAll = prior.ID == 0 || lentNumber(here, prior.ID)
+		if len(here.TrackIDs) == 0 { // split by 1.32.0
+			here.TrackIDs = map[string]int64{}
 		}
-		if moved.ID != "" {
-			if _, err = os.Stat(s.l.File(moved.Path)); errors.Is(err, fs.ErrNotExist) {
-				a = moved
-			}
+		// PublishCue drops these in the parking transaction. A read error
+		// elsewhere in the root may prevent DropUnseen from ever running.
+		for _, t := range s.previous[rel] {
+			here.TrackIDs[t.Path] = t.ID
+			c.Drop = append(c.Drop, t.ID)
 		}
-		if a.ID == "" {
-			var id [16]byte
-			rand.Read(id[:])
-			a.ID = fmt.Sprintf("%x", id)
+		if lentNumber(here, prior.ID) {
+			c.Drop = append(c.Drop, prior.ID)
+			prior = store.TrackRow{}
 		}
 	}
-	old := s.previous[a.Path]
-	prior := s.known[rel]
+	if a.ID == "" {
+		var id [16]byte
+		rand.Read(id[:])
+		a.ID = fmt.Sprintf("%x", id)
+	} else if a.Path == "" {
+		stands = append(stands, a.ParkedPath())
+	}
+	old := s.priorCuts(a)
+	// 先复制再删原件时，两处整轨都可能在库里。原编号在旧目录那一份上。
+	if original := s.known[a.Path]; a.Path != rel && original.ID != 0 {
+		if prior.ID != 0 {
+			c.Drop = append(c.Drop, prior.ID)
+		}
+		prior = original
+	}
 	_, _ = f.Seek(0, io.SeekStart)
 	meta, _ := audio.ReadMeta(f, ext, fi.Size())
 	album := cmp.Or(g.Album, meta.Album, path.Base(path.Dir(rel)))
@@ -548,33 +700,23 @@ func (s *cueScan) album(f *os.File, fi fs.FileInfo, rel string, g cue.File, name
 	if whole.ListRel != "" {
 		parent = s.root.Name
 	}
-	c.Replace = map[string][]store.TrackRow{}
 	var members []store.TrackRow
 	used := map[string]bool{}
-	oldStarts := a.Starts
-	if len(oldStarts) > len(a.Members) {
-		oldStarts = oldStarts[:len(a.Members)]
-	}
-	newStarts := starts[:len(g.Tracks)]
-	basePaths := make([]string, len(g.Tracks))
-	baseSet := make(map[string]bool, len(g.Tracks))
-	for i := range g.Tracks {
-		bp := path.Join(parent, "@cue", a.ID, fmt.Sprintf("%d%s", starts[i], ext))
-		basePaths[i] = bp
-		baseSet[bp] = true
-	}
-	picked := make(map[string]bool, len(g.Tracks))
+	matched := cueMatches(a, starts)
 	for i, tr := range g.Tracks {
 		start, end := starts[i], starts[i+1]
-		p := basePaths[i]
-		// Keep a corrected cut's identity when the same ordinal is unambiguous.
-		// 若旧路径恰好等于某首新曲的真实起点路径，优先让起点等于该路径的那首使用，避免同一张专辑里路径重复覆盖。
-		if len(a.Members) == len(g.Tracks) && len(oldStarts) == len(g.Tracks) && virtual(a.Members[i]) && !slices.Contains(oldStarts, start) && !slices.Contains(newStarts, oldStarts[i]) {
-			if cand := a.Members[i]; !baseSet[cand] && !picked[cand] {
-				p = cand
+		p := matched[i]
+		if !virtual(p) {
+			// 初次拆分仍以采样号命名。后来补入的歌不能复用曾经分配过的路径，
+			// 即使原来的歌已改过起点或已经从这份 CUE 里删掉。
+			name := fmt.Sprintf("%d%s", start, ext)
+			if len(a.Members) > 0 {
+				var id [16]byte
+				rand.Read(id[:])
+				name = fmt.Sprintf("%x%s", id, ext)
 			}
+			p = path.Join(parent, "@cue", a.ID, name)
 		}
-		picked[p] = true
 		title := cmp.Or(tr.Title, fmt.Sprintf("第 %02d 轨", tr.No))
 		artist := cmp.Or(tr.Artist, g.Artist, meta.Artist)
 		t := store.TrackRow{Path: p, Root: whole.Root, Format: formats[ext], Title: title, Artist: artist, Album: album, TrackNo: tr.No, DiscNo: cmp.Or(g.Disc, meta.DiscNo), Tagged: tr.Title != "", Cover: cover, SampleRate: rate, Bits: bits, DurationMS: ((end-start)*1000 + int64(rate)/2) / int64(rate), MTimeMS: fi.ModTime().UnixMilli(), AddedMS: min(fi.ModTime().UnixMilli(), time.Now().UnixMilli())}
@@ -618,29 +760,54 @@ func (s *cueScan) album(f *os.File, fi fs.FileInfo, rel string, g cue.File, name
 		used[p] = true
 	}
 	if prior.ID > 0 {
-		if members[0].Cue != nil && s.known[members[0].Path].ID == 0 {
-			c.From, c.To = rel, members[0].Path
+		// 旧版整轨的编号交给首轨。临时整轨借来的编号只还给原来的单曲，
+		// 前面可能有实体单曲，也可能在缺少 CUE 期间补入了新歌。
+		var dest string
+		if len(a.TrackIDs) == 0 && members[0].Cue != nil {
+			dest = members[0].Path
+		}
+		for _, r := range c.Rows {
+			if a.TrackIDs[r.Path] == prior.ID {
+				dest = r.Path
+				break
+			}
+		}
+		if dest != "" && s.known[dest].ID == 0 {
+			c.From, c.To = prior.Path, dest
 		} else {
 			c.Drop = append(c.Drop, prior.ID)
 		}
 	}
 	c.Replace[whole.ListPath()] = members
+	// 退回期间新加的整轨没有暂存的单曲，也要从旧路径展开。
+	if a.Path != "" && a.Path != rel {
+		previousWhole := store.TrackRow{Path: a.Path}
+		s.l.scopeLocal(&previousWhole)
+		stands = append(stands, previousWhole.ListPath())
+	}
+	for _, p := range stands {
+		c.Replace[p] = members
+	}
 	for _, t := range old {
 		if !used[t.Path] {
-			c.Drop = append(c.Drop, t.ID)
-			var target []store.TrackRow
-			if len(a.Members) == len(members) {
-				if idx := slices.Index(a.Members, t.Path); idx >= 0 {
-					target = members[idx : idx+1]
+			if a.Path != "" { // parked cuts were already removed
+				c.Drop = append(c.Drop, t.ID)
+			}
+			if idx := slices.Index(matched, t.Path); idx >= 0 {
+				// 同一首改用实体单曲。
+				c.Replace[t.ListPath()] = members[idx : idx+1]
+			} else if len(a.Members) != len(members) {
+				// 增删曲目仍按旧起点转移列表，但不挤占已经认出的歌。
+				if idx := cueTrackAt(starts, a.Starts, t.Cue.Local.Start); idx >= 0 && matched[idx] == "" {
+					c.Replace[t.ListPath()] = members[idx : idx+1]
 				}
 			}
-			if target == nil {
-				target = cueTrackAt(starts, members, cueOldStart(t))
-			}
-			c.Replace[t.ListPath()] = target
 		}
 	}
-	a.Path, a.Scope, a.Size, a.Modified, a.Fingerprint = rel, whole.ListRoot, fi.Size(), fi.ModTime().UnixNano(), key
+	if a.Path != rel {
+		c.MovedFrom = a.Path
+	}
+	a.Path, a.Scope, a.Size, a.Modified, a.Fingerprint, a.ParkedScan = rel, whole.ListRoot, fi.Size(), fi.ModTime().UnixNano(), key, 0
 	a.Starts = starts
 	a.Members = nil
 	for _, t := range members {
@@ -684,29 +851,56 @@ func (s *cueScan) single(t store.TrackRow, rel string, candidates []string, grou
 	}
 	return match, match.Path != ""
 }
-func cueOldStart(t store.TrackRow) int64 {
-	if t.Cue != nil && t.Cue.Local != nil {
-		return t.Cue.Local.Start
-	}
-	base := strings.TrimSuffix(path.Base(t.Path), path.Ext(t.Path))
-	n, _ := strconv.ParseInt(base, 10, 64)
-	return n
-}
 
-// cueTrackAt 返回新切法中包含旧起点的那一首；越界时就近指到首首或末首。
-func cueTrackAt(starts []int64, members []store.TrackRow, start int64) []store.TrackRow {
-	if len(members) == 0 {
-		return nil
+// Starts 末项是整轨终点。虚拟路径是身份，路径里的采样号可能早已过时。
+func cueMatches(a store.CueAsset, starts []int64) []string {
+	n := len(starts) - 1
+	matched := make([]string, n)
+	if len(a.Starts) != len(a.Members)+1 {
+		return matched
 	}
-	for i := range members {
-		if starts[i] <= start && start < starts[i+1] {
-			return members[i : i+1]
+	old := a.Starts[:len(a.Members)]
+	for i, start := range starts[:n] {
+		if j, ok := slices.BinarySearch(old, start); ok {
+			matched[i] = a.Members[j]
 		}
 	}
-	if start >= starts[len(members)] {
-		return members[len(members)-1:]
+	// 数量相同且新旧切点都没有碰到相邻轨的起点，才按原序号认作校正。
+	if len(old) == n {
+		for i, start := range starts[:n] {
+			if matched[i] != "" || start >= a.Starts[i+1] || old[i] >= starts[i+1] {
+				continue
+			}
+			if i > 0 && (start <= old[i-1] || old[i] <= starts[i-1]) {
+				continue
+			}
+			matched[i] = a.Members[i]
+		}
 	}
-	return members[:1]
+	return matched
+}
+
+// 新区间内只有这一个旧起点时才有唯一的列表去向。
+func cueTrackAt(starts, previous []int64, start int64) int {
+	i, exact := slices.BinarySearch(starts, start)
+	if exact || i == len(starts) || len(previous) < 2 {
+		return -1
+	}
+	// 首轨前隙变长时，旧起点落在所有新区间之前。只有首轨终点没变，
+	// 才能排除首轨被拆分或与下一首合并的情况。
+	if i == 0 {
+		if start == previous[0] && starts[1] == previous[1] {
+			return 0
+		}
+		return -1
+	}
+	previous = previous[:len(previous)-1] // 不计整轨终点
+	a, _ := slices.BinarySearch(previous, starts[i-1])
+	b, _ := slices.BinarySearch(previous, starts[i])
+	if b-a != 1 {
+		return -1
+	}
+	return i - 1
 }
 
 func (s *cueScan) finish() error {
@@ -715,19 +909,58 @@ func (s *cueScan) finish() error {
 			continue
 		}
 		rows := s.previous[t.Path]
-		slices.SortFunc(rows, func(a, b store.TrackRow) int { return cmp.Compare(a.Cue.Local.Start, b.Cue.Local.Start) })
 		s.l.scopeLocal(&t)
-		c := store.CueChange{From: rows[0].Path, To: t.Path, Replace: map[string][]store.TrackRow{}}
-		for i, r := range rows {
-			if i > 0 {
+		a, err := s.l.st.CueAsset(s.ctx, t.ListRoot, t.Path)
+		if err != nil {
+			return err
+		}
+		same := len(rows) > 0
+		if same && a.ID != "" {
+			key, err := s.audioKey(t.Path)
+			if s.ctx.Err() != nil {
+				return s.ctx.Err()
+			}
+			if err != nil {
+				s.markUnreadable(path.Dir(t.Path), t.Path)
+				continue
+			}
+			same = key == a.Fingerprint
+		}
+		c := store.CueChange{Asset: &a, Collapse: true, Rows: []store.TrackRow{t}, Replace: map[string][]store.TrackRow{}}
+		slices.SortFunc(rows, func(a, b store.TrackRow) int { return cmp.Compare(a.Cue.Local.Start, b.Cue.Local.Start) })
+		// 1.32.0 已经拆好的专辑描述里还没有编号，退回整轨时从现有记录补齐。
+		if !same {
+			if len(a.TrackIDs) == 0 {
+				a.TrackIDs = make(map[string]int64, len(rows))
+			}
+			for _, r := range rows {
+				a.TrackIDs[r.Path] = r.ID
 				c.Drop = append(c.Drop, r.ID)
 			}
-			t.Favorite = t.Favorite || r.Favorite
-			c.Replace[r.ListPath()] = []store.TrackRow{t}
+			c.Collapse = false
+			if a.ID != "" {
+				c.Asset, c.Displaced, c.Vacated, c.VacateAll = nil, &a, t.ListPath(), true
+			}
+		} else {
+			a.TrackIDs = make(map[string]int64, len(rows))
+			for i, r := range rows {
+				a.TrackIDs[r.Path] = r.ID
+				if i == 0 {
+					c.From, c.To = r.Path, t.Path
+				} else {
+					c.Drop = append(c.Drop, r.ID)
+				}
+				t.Favorite = t.Favorite || r.Favorite
+				c.Replace[r.ListPath()] = []store.TrackRow{t}
+			}
 		}
-		c.Rows = []store.TrackRow{t}
+		c.Rows[0] = t
 		if err := s.l.st.PublishCue(s.ctx, s.scan, c); err != nil {
 			return err
+		}
+		if old := c.Displaced; old != nil && len(rows) > 0 {
+			s.previous[old.ParkedPath()] = rows
+			delete(s.previous, t.Path)
 		}
 	}
 	return nil

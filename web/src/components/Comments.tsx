@@ -1,3 +1,4 @@
+import { scrollBehavior } from '../nav';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { api, ApiError, type CommentsPage, type CommentsPrefs, type SongComment } from '../api';
 import { Setting } from './Setting';
@@ -367,7 +368,7 @@ export function TalkSheet({ song, page, start, onClose }: { song: TalkSong; page
       if (n.has(id)) {
         n.delete(id);
         // Folding a long one keeps its start in sight, where the reader was.
-        requestAnimationFrame(() => document.getElementById(`talk-${id}`)?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }));
+        requestAnimationFrame(() => document.getElementById(`talk-${id}`)?.scrollIntoView({ block: 'nearest', behavior: scrollBehavior() }));
       } else n.add(id);
       return n;
     });

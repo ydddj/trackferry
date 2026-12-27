@@ -33,7 +33,8 @@ const shortest = 2100 * time.Millisecond
 // song's sample rate. short is how much of the end is missing: 飞牛 never makes the last piece
 // of a song at 48 kHz, so such songs end up to two seconds early.
 func (m *Manager) MP3(ctx context.Context, guid string, kbps, rate int, w io.Writer) (short time.Duration, err error) {
-	if m.isCue(guid) {
+	// Even for a recovered single the transcode endpoint would cut the first track.
+	if m.isCue(guid) || m.IndexedSingle != nil && m.IndexedSingle(guid, "") {
 		return 0, ErrCue
 	}
 	c, err := m.client()

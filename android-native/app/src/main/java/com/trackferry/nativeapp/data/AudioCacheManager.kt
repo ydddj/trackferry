@@ -346,6 +346,13 @@ class AudioCacheManager(
         return null
     }
 
+    /** 查内嵌封面时只读完整文件，不把预加载算成播放或改动淘汰顺序。 */
+    internal fun artworkFiles(trackId: String): Sequence<File> = QualityTier.entries.asSequence().mapNotNull { tier ->
+        val entry = indexStore.get(trackId, tier.key) ?: return@mapNotNull null
+        if (entry.status != STATUS_COMPLETE) return@mapNotNull null
+        File(entry.filePath).takeIf { it.isFile && entry.sizeBytes > 0 && it.length() == entry.sizeBytes }
+    }
+
     private fun complete(entry: AudioCacheEntry?): AudioCacheEntry? {
         if (entry?.status != STATUS_COMPLETE) return null
         val file = File(entry.filePath)

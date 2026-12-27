@@ -16,7 +16,9 @@ import coil.request.SuccessResult
 import com.trackferry.nativeapp.core.BrandCatalogState
 import com.trackferry.nativeapp.model.ArtworkPalette
 import com.trackferry.nativeapp.ui.LocalTabActive
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlin.math.cos
 import kotlin.math.floor
@@ -162,8 +164,8 @@ internal object WaterFields {
     suspend fun load(context: Context, picture: WaterPicture, token: String): WaterField = withContext(Dispatchers.Default) {
         kept.get(picture.key)?.let { return@withContext it }
         if (picture is WaterPicture.Cover) synchronized(lock) { failed[picture.key] }?.let { return@withContext it }
-        val bitmap = runCatching {
-            when (picture) {
+        val loaded = runCatching {
+            val bitmap = when (picture) {
                 is WaterPicture.Brand -> picture.state.takeIf { it.preset == "custom" }?.let { it.customHero ?: it.customMark }
                     ?: BitmapFactory.decodeResource(context.resources, picture.state.activeSpec.heroRes, BitmapFactory.Options().apply { inScaled = false })
                 is WaterPicture.Cover -> if (picture.url.isBlank()) null else {
@@ -172,18 +174,22 @@ internal object WaterFields {
                     (context.imageLoader.execute(request) as? SuccessResult)?.drawable?.toBitmap()
                 }
             }
-        }.getOrNull()
-        val field = when {
-            bitmap != null -> WaterField.of(square(bitmap), SOURCE, cutout = picture is WaterPicture.Brand)
+            bitmap?.let { WaterField.of(square(it), SOURCE, cutout = picture is WaterPicture.Brand) }
+        }.getOrElse {
+            if (it is CancellationException) throw it
+            null
+        }
+        ensureActive()
+        val field = loaded ?: when {
             picture is WaterPicture.Cover -> WaterField.of(picture.fallback)
             else -> WaterField.of(IntArray(SOURCE * SOURCE), SOURCE, cutout = true)
         }
         // 封面这次没取到：同一次断网里先记下替代色，网络恢复后再清掉重试
         when {
-            picture is WaterPicture.Cover && bitmap == null && picture.url.isNotBlank() -> synchronized(lock) { failed[picture.key] = field }
+            picture is WaterPicture.Cover && loaded == null && picture.url.isNotBlank() -> synchronized(lock) { failed[picture.key] = field }
             else -> {
                 kept.put(picture.key, field)
-                if (picture is WaterPicture.Cover && bitmap != null) synchronized(lock) { failed.clear() }
+                if (picture is WaterPicture.Cover && loaded != null) synchronized(lock) { failed.clear() }
             }
         }
         field

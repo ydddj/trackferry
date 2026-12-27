@@ -2,6 +2,13 @@ package com.trackferry.nativeapp
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.width
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertHasClickAction
+import androidx.compose.ui.test.assertWidthIsAtLeast
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.assertHeightIsEqualTo
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -340,6 +347,40 @@ class SpecParityTest {
         assertTrue(bounds("home.outputChip").bottom <= rule.onRoot().fetchSemanticsNode().boundsInRoot.bottom - clearance)
     }
 
+
+    @Test
+    @Config(qualifiers = "w360dp-h800dp-xhdpi")
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    fun homePillOn360() = checkHomePill(mvMin = 68, acquireMin = 72)
+
+    @Test
+    @Config(qualifiers = "w320dp-h720dp-xhdpi")
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    fun homePillOn320() = checkHomePill(mvMin = 28, acquireMin = 32)
+
+    private fun checkHomePill(mvMin: Int, acquireMin: Int) {
+        val quality = "FLAC 24bit 96kHz"
+        val local = SandboxRepository().library.value.tracks.first().copy(
+            id = "42", sourceKey = "library", qualityLabel = quality, isOfflineCached = false,
+        )
+        val online = local.copy(id = "kugou:1", sourceKey = "kugou")
+        val song = androidx.compose.runtime.mutableStateOf(local)
+        val mv = com.trackferry.nativeapp.ui.MvEntry(setOf(42L)) { _, _ -> }
+        rule.setContent {
+            CompositionLocalProvider(com.trackferry.nativeapp.ui.LocalMv provides mv) {
+                HomeFixture(false, PlaybackSnapshot(queue = listOf(song.value)), emptyList())
+            }
+        }
+        // 无歌词时多一个查找键，仍要给来源和音质留下原来的宽度。
+        rule.onNodeWithContentDescription("MV", substring = true).assertIsDisplayed()
+        val pill = rule.onNodeWithText(quality)
+        pill.assertWidthIsAtLeast(mvMin.dp)
+        song.value = online
+        pill.assertWidthIsAtLeast(acquireMin.dp)
+        rule.onNodeWithContentDescription("转存", substring = true)
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button))
+            .assertHasClickAction()
+    }
 
     private fun renderHome(listen: Boolean) {
         // 基准截图里网页顶上有一条“还没有关联小米账号”，这里也摆上

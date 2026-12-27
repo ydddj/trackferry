@@ -49,7 +49,7 @@ func (x *index) withFilePlaylists(rows []store.FolderPlaylistRow) {
 		}
 		lp := strings.ToLower(p)
 		// 本地曲目优先覆盖同名路径键，避免冲突；多源合并别名已直接指向主记录 i
-		if prev, exists := lowerPath[lp]; !exists || x.rows[prev].GUID != "" {
+		if prev, exists := lowerPath[lp]; !exists || x.rows[prev].Remote() {
 			lowerPath[lp] = i
 		}
 		base := strings.ToLower(path.Base(p))

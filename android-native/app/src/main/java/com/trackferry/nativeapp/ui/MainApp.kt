@@ -471,7 +471,7 @@ fun TrackFerryRoot(
 
         val acquireEntry = rememberEntryAcquire(app, listSession)
         val entryMenu = (currentSheetRoute as? SheetRoute.TrackMenu)?.takeIf { it.entryStart != null || it.searchOnline != null }
-        val favorite = rememberFavoriteAction(app, listSession,
+        val favorite = rememberFavoriteAction(app, listSession, currentTrackId = currentTrack?.id,
             place = listOf(activeTab, libraryPage, entryMenu, currentTrack?.id.takeIf { activeTab == RootTab.Home }))
         val actions = remember(currentTrack?.id, app.repository, favorite) {
             TrackFerryActions(
@@ -1111,6 +1111,7 @@ fun TrackFerryRoot(
                     visible = sheetStack.isNotEmpty() && displayRoute != null,
                     title = sheetTitle,
                     subtitle = sheetSubtitle,
+                    subtitleMaxLines = 2,
                     onDismiss = { if (listen || displayRoute == SheetRoute.PlaybackMembers) popSheet() else clearSheets() },
                     headerAction = sheetHeaderAction,
                     showBack = sheetStack.size > 1,
@@ -2039,7 +2040,7 @@ internal fun NowBarSurface(modifier: Modifier, content: @Composable androidx.com
  * - 收缩态：丝滑降落并嵌入左右两个 48dp 圆球正中间（高 48dp、封面 36dp 正圆、仅留播放键）。
  */
 @Composable
-private fun MiniNowBar(
+internal fun MiniNowBar(
     playback: PlaybackSnapshot,
     activeOutput: OutputTarget,
     onExpandToHome: () -> Unit,
@@ -2159,7 +2160,7 @@ private fun MiniNowBar(
                     },
                 )
             }
-            .clickable(onClick = onExpandToHome),
+            .clickable(onClickLabel = "打开播放器", onClick = onExpandToHome),
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
             // 取流等待态：玻璃表面 105° 低饱和水光掠影（1:1 复刻 ferry.css:210-218 .nowbar.is-waiting::after）
@@ -2195,11 +2196,16 @@ private fun MiniNowBar(
                     coverUrl = track.coverUrl,
                 )
                 Spacer(Modifier.width(DesignTokens.Layout.playerCoverRadiusDp))
+                // 收起后两行也要放得下。用同一上限，避免滑动折叠时字号跟着每帧变。
+                val type = DesignTokens.TypeSize
+                val maxScale = DesignTokens.Layout.chipHeightDp.value / (type.bodyMediumLineHeight.value + type.microLineHeight.value)
+                val textScale = (maxScale / LocalDensity.current.fontScale).coerceAtMost(1f)
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = track.title,
                         color = palette.inkBright,
-                        fontSize = DesignTokens.TypeSize.body,
+                        fontSize = type.body * textScale,
+                        lineHeight = type.bodyMediumLineHeight * textScale,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -2212,8 +2218,10 @@ private fun MiniNowBar(
                             else -> activeOutput.name
                         },
                         color = if (isWaiting) palette.stoneSoft else palette.ink2,
-                        fontSize = DesignTokens.TypeSize.micro,
+                        fontSize = type.micro * textScale,
+                        lineHeight = type.microLineHeight * textScale,
                         maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
                 AnimatedVisibility(
@@ -2226,7 +2234,7 @@ private fun MiniNowBar(
                             .size(DesignTokens.Layout.chipHeightDp)
                             .clip(CircleShape)
                             .then(if (LocalListening.current) Modifier.spec("listen.bar.queue") else Modifier)
-                            .clickable(onClick = onOpenOutput),
+                            .iconButton(if (LocalListening.current) "播放列表" else "切换输出", onClick = onOpenOutput),
                         contentAlignment = Alignment.Center,
                     ) {
                         TfVectorIcon(icon = if (LocalListening.current) TfIcon.Queue else TfIcon.Cast, tint = palette.ink, size = DesignTokens.Layout.gutterDp)
@@ -2236,7 +2244,7 @@ private fun MiniNowBar(
                     modifier = Modifier
                         .size(DesignTokens.Layout.chipHeightDp)
                         .clip(CircleShape)
-                        .clickable(onClick = onTogglePlayPause),
+                        .iconButton(if (playback.isPlaying) "暂停" else "播放", onClick = onTogglePlayPause),
                     contentAlignment = Alignment.Center,
                 ) {
                     if (isWaiting) {
@@ -2275,7 +2283,7 @@ private fun MiniNowBar(
                             .size(DesignTokens.Layout.chipHeightDp)
                             .clip(CircleShape)
                             .alpha(if (playback.canSkipFromBar()) 1f else 0.4f)
-                            .clickable(enabled = playback.canSkipFromBar(), onClick = onNext),
+                            .iconButton("下一首", enabled = playback.canSkipFromBar(), onClick = onNext),
                         contentAlignment = Alignment.Center,
                     ) {
                         TfVectorIcon(icon = TfIcon.Next, tint = palette.ink, size = DesignTokens.Layout.gutterDp + DesignTokens.Layout.dockCapsulePaddingDp / 2)

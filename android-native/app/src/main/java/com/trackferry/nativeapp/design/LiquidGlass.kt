@@ -53,6 +53,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
@@ -362,6 +363,7 @@ fun GlassBottomSheet(
     onBack: (() -> Unit)? = null,
     /** 内容离抽屉两边的距离。选项行自己带内边距的抽屉（播放列表、播放设备）用网页的 10。 */
     bodyPadding: Dp = DesignTokens.Layout.gutterDp,
+    subtitleMaxLines: Int = 1,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val p = LocalPalette.current
@@ -371,6 +373,7 @@ fun GlassBottomSheet(
     }
     val dragOffsetY = remember { Animatable(0f) }
     val dragScope = rememberCoroutineScope()
+    val dismissOnDrag by rememberUpdatedState(onDismiss)
     LaunchedEffect(visible) {
         if (!visible) dragOffsetY.snapTo(0f)
     }
@@ -437,7 +440,7 @@ fun GlassBottomSheet(
                         .pointerInput(Unit) {
                             detectVerticalDragGestures(
                                 onDragEnd = {
-                                    if (dragOffsetY.value > 140f) onDismiss()
+                                    if (dragOffsetY.value > 140f) dismissOnDrag()
                                     // 写入中不让关时也要弹回原位，真关掉时下面的 visible 会直接归零
                                     dragScope.launch {
                                         dragOffsetY.animateTo(
@@ -520,7 +523,7 @@ fun GlassBottomSheet(
                                         color = subtitleColor ?: p.ink2,
                                         fontSize = DesignTokens.TypeSize.caption,
                                         lineHeight = DesignTokens.TypeSize.captionLineHeight,
-                                        maxLines = 1,
+                                        maxLines = subtitleMaxLines,
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                 }

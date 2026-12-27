@@ -4,13 +4,18 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/url"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
+	"trackferry/internal/audio"
 	"trackferry/internal/media"
 	"trackferry/internal/stream"
 )
@@ -79,7 +84,7 @@ func (c *CueCache) write(ctx context.Context, start func() bool, tmp, guid strin
 	return result, size, fmt.Sprintf("%x", hash.Sum(nil)), err
 }
 
-var ErrCueChanged = errors.New("飞牛分轨内容已变化，请重新同步曲库")
+var ErrCueChanged = errors.New("飞牛转码内容已变化，请重新同步曲库")
 
 func (c *CueCache) NeedsCheck(cue *media.Cue) bool {
 	_, ok := c.stale.Load(cue.CacheID)
@@ -126,7 +131,7 @@ func (c *CueCache) Open(ctx context.Context, guid string, cue *media.Cue, size i
 	return f, nil
 }
 
-// convert is the only audio source for an indexed CUE song. A single slot
+// convert is the only audio source for an indexed CUE or DTS song. A single slot
 // keeps background imports from flooding the NAS, and quit is per GUID.
 func (cache *CueCache) convert(ctx context.Context, guid string, src media.CueSource, w io.Writer) (CueResult, error) {
 	m := cache.Manager
@@ -201,4 +206,30 @@ func (s *cueSlot) notify() {
 		close(s.changed)
 		s.changed = nil
 	}
+}
+
+// CueFileKey identifies the listed file independently of its virtual track IDs.
+func (s Song) CueFileKey() string {
+	data, _ := json.Marshal([]any{s.Audio, s.Created})
+	return fmt.Sprintf("%x", sha256.Sum256(data))
+}
+
+// CueHeader is the only exception to the original-stream guard. It gives the
+// scanner metadata only, never a reader that could reach a player.
+func (m *Manager) CueHeader(ctx context.Context, guid, format string, size int64) (audio.Meta, error) {
+	c, err := m.client()
+	if err != nil {
+		return audio.Meta{}, audio.ErrRemoteRead
+	}
+	return audio.RemoteMeta(ctx, format, size, func(ctx context.Context, rng string) (*http.Response, error) {
+		resp, err := c.media(ctx, c.audio, "/track/stream", url.Values{"guid": {guid}}, rng)
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode != http.StatusPartialContent || !strings.HasSuffix(resp.Header.Get("Content-Range"), fmt.Sprintf("/%d", size)) {
+			resp.Body.Close()
+			return nil, io.ErrUnexpectedEOF
+		}
+		return resp, nil
+	})
 }

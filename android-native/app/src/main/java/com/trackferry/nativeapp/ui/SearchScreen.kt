@@ -556,7 +556,7 @@ fun SearchScreen(
                     val tracks = withContext(Dispatchers.IO) {
                         if (scopeTab == 1 && isLive && session != null && app != null) {
                             val detail = session.request("GET", "/api/lists/" + URLEncoder.encode(id, "UTF-8").replace("+", "%20"))
-                            ClientApiService.parsePlaylistEntriesJson(detail.toString(), app.activeBaseUrl(),
+                            ClientApiService.parsePlaylistEntries(detail, app.activeBaseUrl(),
                                 qualityKey = app.playbackStore.state.value.qualityTier.key).map { it.first }
                         } else songs()
                     }.filterNot { it.sourceKey == "missing" || it.dead.isNotBlank() || it.restricted }
@@ -794,14 +794,14 @@ fun SearchScreen(
                     if (query.isNotEmpty()) {
                         Box(
                             modifier = Modifier
-                                .size(32.dp)
+                                .size(DesignTokens.Layout.folderTouchDp)
                                 .clip(CircleShape)
-                                .clickable {
+                                .iconButton("清空搜索") {
                                     query = ""
                                 },
                             contentAlignment = Alignment.Center,
                         ) {
-                            TfVectorIcon(icon = TfIcon.Close, tint = palette.ink2, size = 15.dp)
+                            TfVectorIcon(icon = TfIcon.Close, tint = palette.ink2, size = DesignTokens.Layout.spaceXlDp)
                         }
                     } else {
                         Spacer(Modifier.width(DesignTokens.Layout.trackCoverRadiusDp))
@@ -859,7 +859,7 @@ fun SearchScreen(
                                     history.forEach { item ->
                                         Box(
                                             modifier = Modifier
-                                                .heightIn(min = DesignTokens.Layout.nowBarCoverSizeDp)
+                                                .heightIn(min = DesignTokens.Layout.folderTouchDp)
                                                 .clip(CircleShape)
                                                 .background(palette.ink.copy(alpha = 0.13f))
                                             .clickable { keyboard?.hide(); query = item; ask(item) }
@@ -997,7 +997,7 @@ fun SearchScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(DesignTokens.Layout.nowBarCoverSizeDp)
+                        .height(DesignTokens.Layout.folderTouchDp)
                         .clip(scopeTrackShape)
                         .background(scopeTrackBg)
                         .border(
@@ -1009,7 +1009,7 @@ fun SearchScreen(
                     BoxWithConstraints(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(DesignTokens.Layout.dockCapsulePaddingDp),
+                            .padding(DesignTokens.Layout.folderBarDp),
                     ) {
                         val halfW = maxWidth / 2
                         val lensXState = animateDpAsState(
@@ -1065,7 +1065,7 @@ fun SearchScreen(
                                     Spacer(Modifier.width(6.dp))
                                     if (idx == 1 && onlineSearching) PlaybackSpinner() else Text(
                                         text = countText,
-                                        color = if (selected) palette.ink2 else palette.ink3,
+                                        color = palette.ink2,
                                         fontSize = DesignTokens.TypeSize.caption,
                                     )
                                 }
@@ -1074,7 +1074,7 @@ fun SearchScreen(
                     }
                 }
 
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(DesignTokens.Layout.trackCoverRadiusDp))
 
                 // 二级过滤小胶囊行：全部 | 歌曲 N(+) | 歌手 M | 专辑 K（对齐 Search.tsx:204, 291-297）
                 val songsMoreFlag = if (scopeTab == 0) localTracks.size >= 200 else onlineHasMore
@@ -1090,7 +1090,7 @@ fun SearchScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(DesignTokens.Layout.spaceSmDp),
                 ) {
                     filterSpecs.forEach { (idx, label, countText) ->
                         val selected = filterTab == idx
@@ -1102,10 +1102,14 @@ fun SearchScreen(
                         val disabled = !selected && known && countText == "0"
                         Row(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(16.dp))
+                                .clickable(enabled = !disabled) { filterTab = idx }
+                                .padding(vertical = DesignTokens.Layout.spaceSmDp)
+                                .heightIn(min = DesignTokens.Layout.folderResumeHeightDp)
+                                .alpha(if (disabled) 0.45f else 1f)
+                                .clip(CircleShape)
                                 .background(
                                     when {
-                                        selected -> palette.lensRest
+                                        selected -> palette.ink.copy(alpha = 0.16f)
                                         disabled -> palette.elevated.copy(alpha = 0.25f)
                                         else -> palette.elevated.copy(alpha = 0.55f)
                                     }
@@ -1113,35 +1117,30 @@ fun SearchScreen(
                                 .border(
                                     width = 0.6.dp,
                                     color = if (selected) palette.glassRimStart.copy(alpha = 0.35f) else palette.lineSoft,
-                                    shape = RoundedCornerShape(16.dp),
+                                    shape = CircleShape,
                                 )
-                                .clickable(enabled = !disabled) { filterTab = idx }
-                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                                .padding(horizontal = DesignTokens.Layout.folderGlyphSmallDp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
                                 text = label,
-                                color = when {
-                                    selected -> palette.inkBright
-                                    disabled -> palette.ink3.copy(alpha = 0.5f)
-                                    else -> palette.ink2
-                                },
-                                fontSize = DesignTokens.TypeSize.caption,
+                                color = if (selected) palette.inkBright else palette.ink2,
+                                fontSize = DesignTokens.TypeSize.folderBody,
                                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                             )
-                            if (known && countText != null) {
-                                Spacer(Modifier.width(4.dp))
+                            if (countText != null) {
+                                Spacer(Modifier.width(DesignTokens.Layout.folderChipPadDp))
                                 Text(
-                                    text = countText,
-                                    color = if (disabled) palette.ink3.copy(alpha = 0.45f) else palette.ink3,
-                                    fontSize = 11.sp,
+                                    text = if (known) countText else "\u2007",
+                                    color = palette.ink2,
+                                    fontSize = DesignTokens.TypeSize.folderTiny,
                                 )
                             }
                         }
                     }
                 }
 
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(DesignTokens.Layout.spaceSmDp))
 
                 val showArtists = (filterTab == 0 || filterTab == 2) && activeArtists.isNotEmpty()
                 val showAlbums = (filterTab == 0 || filterTab == 3) && activeAlbums.isNotEmpty()
@@ -1163,7 +1162,7 @@ fun SearchScreen(
                         modifier = Modifier.weight(1f),
                     ) {
                         if (scopeTab == 1 && !answered && !onlineSearching) item {
-                            PwaButton(if (onlineSearchError != null) "再搜一次" else "在线搜“$trimmed”", onClick = { ask(); keyboard?.hide() })
+                            SearchOnlineButton(if (onlineSearchError != null) "再搜一次" else "在线搜“$trimmed”", onClick = { ask(); keyboard?.hide() })
                         }
                         val message = if (scopeTab == 0) localError else onlineSearchError
                         if (message != null) item { Text(message, color = palette.bad) }
@@ -1304,17 +1303,17 @@ fun SearchScreen(
                             else if (error != null && scopeTab == 1) item {
                                 Text(error, color = palette.bad)
                                 PwaButton("再搜一次", onClick = { ask() })
-                            } else if (!showArtists && !showAlbums && (if (scopeTab == 0) localReady else asked == trimmed)) item {
-                                Text("${if (scopeTab == 0) "曲库里" else "在线"}没有名字带“$trimmed”的${if (artist) "歌手" else "专辑"}。", color = palette.ink2)
+                            } else if (error == null && !showArtists && !showAlbums && (if (scopeTab == 0) localReady else asked == trimmed)) item {
+                                Text("${if (scopeTab == 0) "曲库里" else "在线"}没有名字带“$trimmed”的${if (artist) "歌手" else "专辑"}。", modifier = Modifier.fillMaxWidth(), color = palette.ink2, textAlign = TextAlign.Center)
                             }
                         } else if (!showSongs) item {
                             when {
                                 scopeTab == 0 && !localReady || scopeTab == 1 && onlineSearching -> PlaybackSpinner()
                                 scopeTab == 0 && localError == null -> Column {
-                                    Text("曲库里没有“$trimmed”", color = palette.ink2)
-                                    PwaButton("在线找", onClick = { scopeTab = 1; if (!answered && !onlineSearching) ask() })
+                                    Text("曲库里没有“$trimmed”", modifier = Modifier.fillMaxWidth(), color = palette.ink2, textAlign = TextAlign.Center)
+                                    SearchOnlineButton("在线找", onClick = { scopeTab = 1; if (!answered && !onlineSearching) ask() })
                                 }
-                                scopeTab == 1 && answered -> Text(if (listen) "换个歌名或歌手试试" else "在线音源也没有找到。", color = palette.ink2)
+                                scopeTab == 1 && answered -> Text(if (listen) "换个歌名或歌手试试" else "在线音源也没有找到。", modifier = Modifier.fillMaxWidth(), color = palette.ink2, textAlign = TextAlign.Center)
                             }
                         }
                         if (filterTab == 0 && activeTracks.size > 8) item {
@@ -1370,6 +1369,21 @@ fun SearchScreen(
 }
 
 @Composable
+private fun SearchOnlineButton(label: String, onClick: () -> Unit) {
+    val palette = LocalPalette.current
+    Box(Modifier.fillMaxWidth().padding(top = DesignTokens.Layout.spaceXlDp), contentAlignment = Alignment.Center) {
+        Box(Modifier.heightIn(min = DesignTokens.Layout.folderTouchDp)
+            .clip(RoundedCornerShape(DesignTokens.Layout.chipRadiusDp))
+            .background(palette.ink.copy(alpha = if (palette.isDark) 0.11f else 0.08f))
+            .clickable(onClick = onClick)
+            .padding(horizontal = DesignTokens.Layout.gutterDp, vertical = DesignTokens.Layout.spaceSmDp),
+            contentAlignment = Alignment.Center) {
+            Text(label, color = palette.inkBright, fontSize = DesignTokens.TypeSize.body, textAlign = TextAlign.Center)
+        }
+    }
+}
+
+@Composable
 private fun SearchGroupRow(
     title: String,
     leadLabel: String,
@@ -1391,7 +1405,7 @@ private fun SearchGroupRow(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 64.dp)
+                .heightIn(min = DesignTokens.Layout.trackRowMinHeightDp)
                 .clip(RoundedCornerShape(14.dp))
                 .clickable(onClick = onClick)
                 .padding(vertical = 7.dp, horizontal = 2.dp),
@@ -1399,8 +1413,8 @@ private fun SearchGroupRow(
         ) {
             CoverArtwork(
                 artwork = artwork,
-                size = 50.dp,
-                cornerRadius = if (isCircle) 25.dp else 9.dp,
+                size = DesignTokens.Layout.hitCoverDp,
+                cornerRadius = if (isCircle) DesignTokens.Layout.hitCoverDp / 2 else DesignTokens.Layout.spaceMdDp,
                 coverUrl = coverUrl,
             )
             Spacer(Modifier.width(12.dp))
@@ -1462,7 +1476,7 @@ private fun SearchGroupRow(
                     .clip(CircleShape)
                     .background(palette.elevated2.copy(alpha = 0.85f))
                     .border(0.6.dp, palette.lineSoft, CircleShape)
-                    .clickable(enabled = !busy, onClick = onPlay),
+                    .iconButton("播放$title", enabled = !busy, onClick = onPlay),
                 contentAlignment = Alignment.Center,
             ) {
                 if (waiting) PlaybackSpinner() else TfVectorIcon(icon = TfIcon.Play, tint = palette.inkBright, size = 15.dp)
@@ -1500,7 +1514,7 @@ private fun SearchHit(track: Track, online: Boolean, isPlaying: Boolean, divider
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 64.dp)
+                .heightIn(min = DesignTokens.Layout.trackRowMinHeightDp)
                 .clip(RoundedCornerShape(14.dp))
                 .clickable(enabled = !isUnavailable && !busy) {
                     onPlay()
@@ -1509,7 +1523,7 @@ private fun SearchHit(track: Track, online: Boolean, isPlaying: Boolean, divider
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
-                modifier = Modifier.size(50.dp),
+                modifier = Modifier.size(DesignTokens.Layout.hitCoverDp),
                 contentAlignment = Alignment.Center,
             ) {
                 if (online && track.coverUrl.isNullOrBlank()) {
@@ -1519,17 +1533,18 @@ private fun SearchHit(track: Track, online: Boolean, isPlaying: Boolean, divider
                         size = DesignTokens.Layout.trackCoverSizeDp,
                     )
                 } else {
-                    CoverArtwork(artwork = track.artwork, size = 50.dp, cornerRadius = 9.dp, coverUrl = track.coverUrl)
+                    CoverArtwork(artwork = track.artwork, size = DesignTokens.Layout.hitCoverDp, cornerRadius = DesignTokens.Layout.spaceMdDp, coverUrl = track.coverUrl)
                 }
-                if (waiting) PlaybackSpinner() else if (isPlaying) {
+                if (waiting || isPlaying) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .clip(RoundedCornerShape(9.dp))
+                            .clip(RoundedCornerShape(DesignTokens.Layout.spaceMdDp))
                             .background(Color.Black.copy(alpha = 0.48f)),
                         contentAlignment = Alignment.Center,
                     ) {
-                        PlayingEqBars(color = Color.White, barWidth = 2.5.dp, maxHeight = 15.dp)
+                        if (waiting) PlaybackSpinner(Color.White)
+                        else PlayingEqBars(color = Color.White, barWidth = 2.5.dp, maxHeight = 15.dp)
                     }
                 }
             }
@@ -1568,7 +1583,7 @@ private fun SearchHit(track: Track, online: Boolean, isPlaying: Boolean, divider
                             )
                             Text(
                                 text = displaySourceName,
-                                color = palette.ink3,
+                                color = palette.ink2,
                                 fontSize = DesignTokens.TypeSize.dockLabel,
                                 maxLines = 1,
                             )
@@ -1580,7 +1595,7 @@ private fun SearchHit(track: Track, online: Boolean, isPlaying: Boolean, divider
                     if (online && noteText.isNotBlank()) {
                         Text(
                             text = noteText,
-                            color = if (isUnavailable) palette.bad else palette.ink3,
+                            color = if (isUnavailable) palette.bad else palette.ink2,
                             fontSize = DesignTokens.TypeSize.dockLabel,
                             fontWeight = if (isUnavailable) FontWeight.Medium else FontWeight.Normal,
                             maxLines = 1,
@@ -1593,14 +1608,14 @@ private fun SearchHit(track: Track, online: Boolean, isPlaying: Boolean, divider
             if (!isUnavailable) {
                 Box(
                     modifier = Modifier
-                        .size(36.dp)
+                        .size(DesignTokens.Layout.folderChildArtDp, DesignTokens.Layout.searchBoxHeightDp)
                         .clip(CircleShape)
-                        .clickable {
+                        .iconButton("${track.title}，更多操作") {
                             actions?.openSearchMenu(track, online) ?: onEnqueueNext(track)
                         },
                     contentAlignment = Alignment.Center,
                 ) {
-                    TfVectorIcon(icon = TfIcon.MoreDots, tint = palette.ink2, size = 19.dp)
+                    TfVectorIcon(icon = TfIcon.MoreDots, tint = palette.ink2, size = DesignTokens.Layout.deviceIconDp)
                 }
             }
         }

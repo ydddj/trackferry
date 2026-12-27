@@ -1549,11 +1549,6 @@ class PlaybackController(
             store.setErrorMessage(null)
             isUsingSandboxSynth = synthMode
 
-            val artworkUri = if (!track.coverUrl.isNullOrBlank()) {
-                Uri.parse(track.coverUrl)
-            } else {
-                Uri.parse("trackferry://artwork/${Uri.encode(track.id)}")
-            }
             val mediaItem = MediaItem.Builder()
                 .setMediaId(track.id)
                 .setCustomCacheKey("${track.id}@@$qualityKey")
@@ -1565,7 +1560,7 @@ class PlaybackController(
                         .setArtist(track.artist)
                         .setSubtitle(track.artist)
                         .setAlbumTitle(track.album)
-                        .setArtworkUri(artworkUri)
+                        .setArtworkUri(track.sessionArtworkUri())
                         .build()
                 )
                 .build()

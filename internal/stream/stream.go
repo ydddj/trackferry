@@ -295,6 +295,8 @@ type Server struct {
 	// MP3 converts lossless songs for speakers that ask for it, and keeps what it converted.
 	// Without ffmpeg (MP3.FFmpeg ""), only the music servers' songs convert, by Transcode.
 	MP3 *MP3
+	// OriginalOnly excludes files whose upstream transcode would play a wrong cut.
+	OriginalOnly func(rel string) bool
 	// Transcode has a music server convert one of its songs (a Remote name) to MP3 at kbps,
 	// written to w.
 	Transcode func(ctx context.Context, rel string, kbps int, w io.Writer) error
@@ -622,6 +624,9 @@ func (s *Server) SongContext(ctx context.Context, rel, label string, d time.Dura
 func (s *Server) song(rel, label string, d time.Duration) (*item, string, error) {
 	if s.remote(rel) {
 		open, ext := s.Remote(rel)
+		if ext == ".alac" {
+			ext = ".m4a"
+		}
 		if open == nil {
 			return nil, "", errors.New("song is no longer in the library")
 		}

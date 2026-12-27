@@ -51,20 +51,33 @@ private class FavoriteAsk(val track: Track, val choices: List<Pair<String, Strin
 
 /** 写入跑在应用里，一定做完。[place] 是点红心时的页面和歌，变了就不再弹窗，没成功的改用底部提示。 */
 @Composable
-internal fun rememberFavoriteAction(app: TrackFerryApp, session: NetworkRepository.ListSession, place: Any?): (Track) -> Unit {
+internal fun rememberFavoriteAction(app: TrackFerryApp, session: NetworkRepository.ListSession, place: Any?, currentTrackId: String?): (Track) -> Unit {
     val writing = remember { mutableStateMapOf<String, Boolean>() }
     val latest by rememberUpdatedState(session to place)
     var ask by remember(session, place) { mutableStateOf<FavoriteAsk?>(null) }
 
+    // 只撤回自己发出的那条，不能清掉后来出现的播放或加歌提示。
+    var failure by remember { mutableStateOf<com.trackferry.nativeapp.model.PlaybackNotice?>(null) }
+    fun clearFailure() {
+        failure?.let(app.playbackStore::dismissNotice)
+        failure = null
+    }
+    fun reportFailure(message: String) {
+        app.playbackStore.setErrorMessage(message)
+        failure = app.playbackStore.state.value.notice?.takeIf { it.failed && it.text == message }
+    }
+    DisposableEffect(currentTrackId) { onDispose { clearFailure() } }
+
     fun submit(track: Track, ids: List<String>? = null) {
         if (track.id in writing || track.sourceKey == "missing") return
+        clearFailure()
         if (app.serverConfig.value.isSandboxMode) {
             app.playbackStore.setFavorite(track.id, !track.isFavorite)
             app.repository.setFavorite(track, !track.isFavorite)
             return
         }
         if (!session.current()) {
-            app.playbackStore.setErrorMessage("服务端或账号已切换，请再点一次")
+            reportFailure("服务端或账号已切换，请再点一次")
             return
         }
         val here = session to place
@@ -80,7 +93,7 @@ internal fun rememberFavoriteAction(app: TrackFerryApp, session: NetworkReposito
                         val state = session.favoriteState(track)
                         if (state.needsChoice) {
                             if (canAsk()) ask = FavoriteAsk(track, state.locations)
-                            else app.playbackStore.setErrorMessage("${name}收藏在多个位置，还没有移除，请回到这首歌再选")
+                            else reportFailure("${name}收藏在多个位置，还没有移除，请回到这首歌再选")
                             return@launch
                         }
                     }
@@ -90,14 +103,14 @@ internal fun rememberFavoriteAction(app: TrackFerryApp, session: NetworkReposito
                         !session.current() -> Unit
                         !result.incomplete -> if (ask?.track?.id == track.id) ask = null
                         canAsk() -> ask = FavoriteAsk(track, report = result)
-                        else -> app.playbackStore.setErrorMessage("${name}的收藏没有全部完成。${result.problems}")
+                        else -> reportFailure("${name}的收藏没有全部完成。${result.problems}")
                     }
                 }.onFailure {
                     if (!session.current()) return@launch
                     val message = it.message ?: "收藏未确认，请刷新"
                     val open = ask?.takeIf { a -> latest == here && a.track.id == track.id }
                     if (open != null) open.error = message
-                    else app.playbackStore.setErrorMessage("${name}${if (track.isFavorite) "取消收藏" else "收藏"}没成功：$message")
+                    else reportFailure("${name}${if (track.isFavorite) "取消收藏" else "收藏"}没成功：$message")
                 }
             } finally { writing.remove(track.id) }
         }

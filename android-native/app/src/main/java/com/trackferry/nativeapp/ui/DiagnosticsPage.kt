@@ -203,7 +203,7 @@ fun DiagnosticsSubPage(onBack: () -> Unit) {
             title = "诊断日志",
             scrolled = scrolled,
             onBack = onBack,
-            onScrollTop = { scope.launch { listState.animateScrollToItem(0) } },
+            onScrollTop = { scope.launch { listState.scrollToPageItem(0) } },
             modifier = Modifier.align(Alignment.TopCenter),
         )
     }

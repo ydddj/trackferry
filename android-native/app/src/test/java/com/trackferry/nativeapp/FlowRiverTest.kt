@@ -7,9 +7,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalView
@@ -24,6 +26,7 @@ import com.trackferry.nativeapp.design.ThemePreset
 import com.trackferry.nativeapp.design.TrackFerryTheme
 import com.trackferry.nativeapp.ui.FlowRecord
 import com.trackferry.nativeapp.ui.FlowVerticalRiverStage
+import com.trackferry.nativeapp.ui.LocalTabActive
 import com.trackferry.nativeapp.ui.buildFlowLanes
 import com.trackferry.nativeapp.ui.flowLight
 import com.trackferry.nativeapp.ui.flowOfCommand
@@ -230,6 +233,72 @@ class FlowRiverTest {
         assertFalse(f.decided)
         assertEquals(listOf("kuwo"), f.probes.filter { it.asked }.map { it.sourceKey })
         assertEquals("正在问酷我", flowPhase(f, 700f))
+    }
+
+    @Test
+    fun landingAndReturningShowCurrentTimeOnTheFirstFrame() {
+        rule.mainClock.autoAdvance = false
+        val r = push(library).copy(open = true, phase = "playing", elapsedMs = 0L, phaseAtMs = 1000L, durationMs = 0L)
+        var stage by mutableStateOf(0f)
+        var active by mutableStateOf(true)
+        var time = 13_000L
+        var reads = 0
+        rule.setContent {
+            CompositionLocalProvider(LocalTabActive provides active) {
+                TrackFerryTheme(ThemePreset.Night) {
+                    FlowVerticalRiverStage(r, { stage }, emptyList(), reducedMotion = true,
+                        serverNowMs = { reads++; time }, modifier = Modifier.fillMaxWidth().height(DesignTokens.Layout.flowStageDp))
+                }
+            }
+        }
+        rule.mainClock.advanceTimeBy(100)
+        assertEquals(0, reads)
+        // 手动时钟下先通知 Compose 状态已变，只推进实际显示的第一帧。
+        fun nextFrame(change: () -> Unit) {
+            rule.runOnIdle(change)
+            Snapshot.sendApplyNotifications()
+            rule.mainClock.advanceTimeByFrame()
+        }
+        nextFrame { stage = r.totalMs.toFloat() }
+        rule.onNodeWithText("0:12").assertExists()
+        assertEquals(1, reads)
+        nextFrame { active = false }
+        rule.mainClock.advanceTimeBy(3000)
+        assertEquals(1, reads)
+        time = 16_000L
+        nextFrame { active = true }
+        rule.onNodeWithText("0:15").assertExists()
+        assertEquals(2, reads)
+    }
+
+    @Test
+    fun stillRiverKeepsPlaybackTimeWithoutRedrawingTheFish() {
+        rule.mainClock.autoAdvance = false
+        val r = push(library).copy(open = true, phase = "playing", elapsedMs = 1000L, phaseAtMs = 1000L, durationMs = 0L)
+        var time = 2000L
+        var reads = 0
+        lateinit var view: View
+        rule.setContent {
+            view = LocalView.current
+            TrackFerryTheme(ThemePreset.Night) {
+                FlowVerticalRiverStage(r, { r.totalMs.toFloat() }, emptyList(), reducedMotion = true,
+                    serverNowMs = { reads++; time }, modifier = Modifier.fillMaxWidth().height(DesignTokens.Layout.flowStageDp))
+            }
+        }
+        fun frame(): Bitmap {
+            val b = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+            rule.runOnUiThread { view.draw(android.graphics.Canvas(b)) }
+            return b
+        }
+        rule.mainClock.advanceTimeBy(100)
+        rule.onNodeWithText("0:02").assertExists()
+        val first = frame()
+        rule.mainClock.advanceTimeBy(500)
+        assertTrue(first.sameAs(frame()))
+        time += 1000L
+        rule.mainClock.advanceTimeBy(600)
+        rule.onNodeWithText("0:03").assertExists()
+        assertTrue("只需要按秒读时钟，实际 $reads 次", reads in 2..3)
     }
 
     @Test

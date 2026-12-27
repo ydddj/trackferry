@@ -1003,10 +1003,10 @@ fun HomeScreen(
                             }
                         }
                     }
-                    Spacer(Modifier.width(if (tight) DesignTokens.Layout.spaceXlDp else DesignTokens.Layout.dockCapsulePaddingDp))
+                    if (tight) Spacer(Modifier.width(DesignTokens.Layout.spaceXlDp))
                     Box(
                         modifier = Modifier
-                            .size(DesignTokens.Layout.sheetHandleWidthDp)
+                            .size(DesignTokens.Layout.folderTouchDp)
                             .clip(CircleShape)
                             .semantics { contentDescription = (if (track.isFavorite) "取消收藏" else "收藏") + track.title }
                             .clickable(role = Role.Button, onClick = onToggleFavorite),
@@ -1018,10 +1018,9 @@ fun HomeScreen(
                             size = DesignTokens.Layout.chipRadiusDp,
                         )
                     }
-                    Spacer(Modifier.width(DesignTokens.Layout.dockCapsulePaddingDp / 2))
                     Box(
                         modifier = Modifier
-                            .size(DesignTokens.Layout.sheetHandleWidthDp)
+                            .size(DesignTokens.Layout.folderTouchDp)
                             .clip(CircleShape)
                             .semantics { contentDescription = "把${track.title}加入歌单" }
                             .clickable(role = Role.Button, onClick = onOpenAddToPlaylist),
@@ -1034,27 +1033,28 @@ fun HomeScreen(
                         )
                     }
                     if (LocalMv.current.has(track)) {
-                        Spacer(Modifier.width(DesignTokens.Layout.dockCapsulePaddingDp))
+                        if (tight) Spacer(Modifier.width(DesignTokens.Layout.dockCapsulePaddingDp))
                         MvTag(track, big = true)
                     }
                     if (lyrics.isEmpty()) {
                         Box(
-                            modifier = Modifier.size(DesignTokens.Layout.sheetHandleWidthDp).clip(CircleShape)
+                            modifier = Modifier.size(DesignTokens.Layout.folderTouchDp).clip(CircleShape)
                                 .semantics { contentDescription = "手动查找歌词" }
                                 .clickable(role = Role.Button) { showLyricPicker = true },
                             contentAlignment = Alignment.Center,
                         ) {
-                            TfVectorIcon(TfIcon.Search, palette.ink2, size = DesignTokens.Layout.chipRadiusDp)
+                            TfVectorIcon(TfIcon.Search, palette.ink2, size = DesignTokens.Layout.folderToolbarRadiusDp)
                         }
                     }
                     // 对齐 Home.tsx:495 AcquireButton：在线歌曲且服务端已配置转存时展示「转存到曲库」下载键
                     if (isOnlineTrack && !listen && acquireReady) {
-                        Spacer(Modifier.width(DesignTokens.Layout.dockCapsulePaddingDp / 2))
+                        if (tight) Spacer(Modifier.width(DesignTokens.Layout.dockCapsulePaddingDp / 2))
                         Box(
                             modifier = Modifier
                                 .size(DesignTokens.Layout.sheetHandleWidthDp)
                                 .clip(CircleShape)
-                                .clickable(enabled = !acquireBusy) {
+                                .semantics { contentDescription = "把${track.title}转存到曲库" }
+                                .clickable(enabled = !acquireBusy, role = Role.Button) {
                                     val liveApp = app ?: return@clickable
                                     if (liveApp.switchingRepository.isSandboxMode()) {
                                         acquireDone = true
@@ -1148,7 +1148,7 @@ fun HomeScreen(
                                         contentAlignment = Alignment.Center,
                                     ) {
                                         TfVectorIcon(TfIcon.Search, if (lyricChosen) palette.stone else palette.ink3,
-                                            size = DesignTokens.Layout.gutterDp)
+                                            size = DesignTokens.Layout.folderToolbarRadiusDp)
                                     }
                                 }
                                 Box(
@@ -1162,7 +1162,7 @@ fun HomeScreen(
                                     TfVectorIcon(
                                         icon = TfIcon.LyricOffset,
                                         tint = if (playback.lyricOffsetMs != 0L) palette.stone else palette.ink3,
-                                        size = DesignTokens.Layout.gutterDp,
+                                        size = DesignTokens.Layout.deviceIconDp,
                                     )
                                 }
                             }
@@ -1206,6 +1206,7 @@ fun HomeScreen(
                             contentAlignment = Alignment.TopCenter,
                         ) {
                             ReflectedPlayerCover(
+                                animateReflection = performanceTier != PerformanceTier.Low,
                                 artwork = track.artwork,
                                 coverSize = idealCover,
                                 cornerRadius = DesignTokens.Layout.space2xlDp,
@@ -1408,12 +1409,15 @@ fun HomeScreen(
                 Spacer(Modifier.height(DesignTokens.Layout.sheetHandleHeightDp))
 
                 // 2. 左上角 76dp 封面（带真实水面倒影）+ 右侧歌名/歌手/音质/收藏/加歌单
+                // 操作行向右借用外边距，歌名和歌手仍保留原来的右边距。
+                val actionInset = DesignTokens.Layout.spaceXlDp
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = DesignTokens.Layout.gutterDp),
+                        .padding(start = DesignTokens.Layout.gutterDp, end = DesignTokens.Layout.gutterDp - actionInset),
                 ) {
                     ReflectedPlayerCover(
+                        animateReflection = performanceTier != PerformanceTier.Low,
                         artwork = track.artwork,
                         coverSize = DesignTokens.Layout.playerCoverDp,
                         cornerRadius = DesignTokens.Layout.playerCoverRadiusDp,
@@ -1439,6 +1443,7 @@ fun HomeScreen(
                             fontWeight = FontWeight.Medium,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(end = actionInset),
                         )
                         Spacer(Modifier.height(DesignTokens.Layout.dockCapsulePaddingDp))
                         Text(
@@ -1448,6 +1453,7 @@ fun HomeScreen(
                             lineHeight = DesignTokens.TypeSize.bodyLineHeight,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(end = actionInset),
                         )
                         Spacer(Modifier.height(DesignTokens.Layout.trackCoverRadiusDp))
                         TrackMetaActionsRow(tight = false)
@@ -1925,6 +1931,7 @@ private fun KaraokeActiveLineText(
 
 @Composable
 private fun BreathingInterludeDots(alpha: Float = 1f) {
+    if (!LocalTabActive.current) return
     val palette = LocalPalette.current
     val transition = rememberInfiniteTransition(label = "Interlude")
     // 只拿 State，点的明暗在绘制阶段算，呼吸时不重组
@@ -1964,11 +1971,11 @@ private fun PlayPauseOrbButton(
     onClick: () -> Unit,
 ) {
     val palette = LocalPalette.current
-    val isWaiting = isBuffering
-    val transition = rememberInfiniteTransition(label = "PlayRing")
+    val isWaiting = isBuffering && LocalTabActive.current
     // 1:1 对齐 ferry.css:116-183「液态水光环 + 柔光弥散 + 细水波纹 + 图标呼吸」
     // 三个动画只在取流等待时挂上：平时不挂，过渡就不再每帧要帧；值都在绘制阶段读，等待时也不重组
     val waitAnims = if (isWaiting) {
+        val transition = rememberInfiniteTransition(label = "PlayRing")
         PlayRingAnims(
             sweepAngle = transition.animateFloat(
                 initialValue = 0f,
@@ -2006,14 +2013,7 @@ private fun PlayPauseOrbButton(
         modifier = Modifier
             .size(DesignTokens.Layout.controlMainIconDp + DesignTokens.Layout.gutterDp)
             .alpha(if (enabled) 1f else DISABLED_ALPHA)
-            .semantics { contentDescription = label }
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                enabled = enabled,
-                role = Role.Button,
-                onClick = onClick,
-            ),
+            .iconButton(label, enabled, onClick),
         contentAlignment = Alignment.Center,
     ) {
         if (waitAnims != null) {
@@ -2133,8 +2133,7 @@ private const val DISABLED_ALPHA = 0.5f
 private fun Modifier.deckButton(label: String, enabled: Boolean = true, onClick: () -> Unit): Modifier = this
     .alpha(if (enabled) 1f else DISABLED_ALPHA)
     .clip(CircleShape)
-    .semantics { contentDescription = label }
-    .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+    .iconButton(label, enabled, onClick)
 
 private class PlayRingAnims(
     val sweepAngle: State<Float>,
@@ -2144,9 +2143,9 @@ private class PlayRingAnims(
 
 @Composable
 internal fun MiniWaveBars(isPlaying: Boolean, tint: Color) {
-    val transition = rememberInfiniteTransition(label = "MiniWave")
     // 暂停时不挂动画，过渡就停帧；播放时值只在下面的 Canvas 里读
-    val bars = if (isPlaying) {
+    val bars = if (isPlaying && LocalTabActive.current) {
+        val transition = rememberInfiniteTransition(label = "MiniWave")
         listOf(
             transition.animateFloat(
                 initialValue = 0.35f,

@@ -296,12 +296,30 @@ const base = `http://127.0.0.1:${srv.address().port}`;
 const browser = await launchBrowser();
 
 try {
-  // 飞牛分轨有固定音质。窄屏仍看得清码率，展开后能看到缺尾时长且不会误选其他码率。
+  // 没有本机转码器时，收回的单曲直接播原文件，不应一直查询省流副本。
   {
+    const ctx = await browser.newContext({ serviceWorkers: 'block' });
+    const page = await ctx.newPage();
+    await seedHereQueue(page, { song: { key: 't1', n: 1, track_id: 1, title: '潮声', artist: '山雀', duration_ms: 30000 } });
+    await page.addInitScript(() => localStorage.setItem('trackferry.kbps.home', '128'));
+    const queries = [];
+    await page.route('**/api/tech?*', (route) => {
+      queries.push(new URL(route.request().url()).searchParams.get('kbps'));
+      return route.fulfill({ json: { original_only: true, format: 'flac', tier: 'lossless', label: 'FLAC', known: true, origin: 'feiniu', origin_name: '飞牛音乐' } });
+    });
+    await page.goto(base + '/#/home');
+    await page.locator('button.tech-pill').waitFor({ timeout: 6000 });
+    await page.waitForTimeout(3300);
+    assert.deepEqual(queries, ['128']);
+    await ctx.close();
+  }
+
+  // 飞牛分轨和 DTS 有固定音质。窄屏仍看得清码率，展开后不会误选其他码率。
+  for (const dts of [false, true]) {
     const ctx = await browser.newContext({ viewport: { width: 360, height: 800 }, serviceWorkers: 'block' });
     const page = await ctx.newPage();
     const song = { key: 't1', n: 1, track_id: 1, title: '夜渡潮声', artist: '林渡舟', duration_ms: 30000 };
-    const tech = { cue: true, format: 'mp3', kbps: 320, tier: 'high', known: true, origin: 'feiniu', origin_name: '飞牛音乐', from: 'FLAC 48kHz 整轨', label: 'MP3 320k · CUE 仅转码 · 结尾缺约 1.2 秒', missing_tail_ms: 1200 };
+    const tech = dts ? { dts: true, format: 'mp3', kbps: 320, tier: 'high', known: true, origin: 'feiniu', origin_name: '飞牛音乐', from: 'DTS', label: 'MP3 320k · DTS 转码' } : { cue: true, format: 'mp3', kbps: 320, tier: 'high', known: true, origin: 'feiniu', origin_name: '飞牛音乐', from: 'FLAC 48kHz 整轨', label: 'MP3 320k · CUE 仅转码 · 结尾缺约 1.2 秒', missing_tail_ms: 1200 };
     await page.route('**/api/tech?*', (r) => r.fulfill({ json: tech }));
     await page.route('**/api/versions?*', (r) => r.fulfill({ json: { versions: [{ ...song, source: 'library', tech }] } }));
     await seedHereQueue(page, { song });
@@ -314,7 +332,10 @@ try {
     await quality.click();
     const sheet = page.getByRole('dialog');
     await sheet.getByRole('listitem').waitFor({ timeout: 4000 });
-    assert.match(await sheet.innerText(), /1[.]2/);
+    if (dts) {
+      assert.match(await sheet.innerText(), /DTS/);
+      assert.doesNotMatch(await sheet.innerText(), /CUE/);
+    } else assert.match(await sheet.innerText(), /1[.]2/);
     assert.equal(await sheet.getByRole('radiogroup').count(), 0);
     await ctx.close();
   }

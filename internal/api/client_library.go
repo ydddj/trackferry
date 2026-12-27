@@ -288,7 +288,7 @@ func (s *Server) clientLibrarySync(w http.ResponseWriter, r *http.Request) {
 			albums, artists, catalogTag = clientCatalog(view)
 			playlists = s.clientPlaylistSummaries(ctx)
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
+		writeListJSON(w, r, len(albums)+len(artists)+len(playlists), map[string]any{
 			"version":              latestVersion,
 			"latest_version":       latestVersion,
 			"full_sync":            true,
@@ -346,13 +346,16 @@ func (s *Server) clientLibrarySync(w http.ResponseWriter, r *http.Request) {
 	deletedTrackIDs := []int64{}
 	seen := make(map[int64]bool, len(trackAction))
 	for id, act := range trackAction {
-		if act == store.ChangeDelete {
+		t, ok := view.Track(id)
+		// 分轨可能在后续页恢复原编号。客户端攒齐所有页才删除，
+		// 所以当前仍独立存在的编号要发更新，合并到别首歌的仍发删除。
+		if act == store.ChangeDelete && (!ok || t.ID != id) {
 			deletedTrackIDs = append(deletedTrackIDs, id)
 			continue
 		}
 		// Only emit the canonical copy. Disabled sources are absent from
 		// this published view and source changes already force a full reset.
-		if t, ok := view.Track(id); ok && !seen[t.ID] {
+		if ok && !seen[t.ID] {
 			seen[t.ID] = true
 			tracks = append(tracks, snapshotTrack(view, t))
 		}
@@ -378,7 +381,7 @@ func (s *Server) clientLibrarySync(w http.ResponseWriter, r *http.Request) {
 	}
 	slices.Sort(deletedPlaylistIDs)
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	writeListJSON(w, r, len(albums)+len(artists)+len(playlists), map[string]any{
 		"version":              pageVersion,
 		"latest_version":       latestVersion,
 		"full_sync":            false,
@@ -460,6 +463,9 @@ func safeDownloadFilename(t store.TrackRow, kbps int, aac bool) string {
 			}
 		} else if ext == "" && t.Format != "" {
 			ext = "." + strings.ToLower(t.Format)
+		}
+		if ext == ".alac" { // the codec's name; the file is an M4A
+			ext = ".m4a"
 		}
 	}
 	return base + ext
@@ -555,8 +561,9 @@ func (s *Server) clientStream(download bool) http.HandlerFunc {
 		}
 
 		local := t.Cue != nil && t.Cue.Local != nil
-		if local && !s.Stream.FFmpeg() {
-			kbps = 0
+		recovered := s.Library.OriginalOnly(t.Path)
+		if (local || recovered) && !s.Stream.FFmpeg() {
+			kbps, quality, codec = 0, "original", ""
 		}
 		aac := codec == "aac"
 		etag := trackETag(t, quality, codec)
@@ -589,7 +596,7 @@ func (s *Server) clientStream(download bool) http.HandlerFunc {
 				s.Log.Warn("客户端　转码失败，回退原文件", "歌", label, "码率", kbps, "原因", err)
 			}
 		}
-		if local && download && kbps > 0 {
+		if (local || recovered) && download && kbps > 0 {
 			fname := safeDownloadFilename(t, 0, false)
 			w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q; filename*=UTF-8''%s", fname, url.PathEscape(fname)))
 		}

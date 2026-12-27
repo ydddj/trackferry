@@ -42,6 +42,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.animateScrollBy
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -71,6 +72,7 @@ import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.relocation.BringIntoViewRequester
@@ -869,7 +871,7 @@ fun TVSubPage(onBack: () -> Unit) {
             title = "电视和投放",
             scrolled = scrolled,
             onBack = onBack,
-            onScrollTop = { scope.launch { listState.animateScrollToItem(0) } },
+            onScrollTop = { scope.launch { listState.scrollToPageItem(0) } },
             modifier = Modifier.align(Alignment.TopCenter),
         )
     }
@@ -2324,7 +2326,7 @@ fun SaySubPage(
             title = "怎么说",
             scrolled = scrolled,
             onBack = onBack,
-            onScrollTop = { sayScope.launch { listState.animateScrollToItem(0) } },
+            onScrollTop = { sayScope.launch { listState.scrollToPageItem(0) } },
             modifier = Modifier.align(Alignment.TopCenter),
         )
     }
@@ -2441,8 +2443,8 @@ private fun OverWaveCanvas(
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalPalette.current
-    val infinite = rememberInfiniteTransition(label = "OverWave")
-    val phase by infinite.animateFloat(
+    val infinite = if (LocalTabActive.current) rememberInfiniteTransition(label = "OverWave") else null
+    val phase = infinite?.animateFloat(
         initialValue = 0f,
         targetValue = (2f * PI).toFloat(),
         animationSpec = infiniteRepeatable(tween(2400, easing = LinearEasing), RepeatMode.Restart),
@@ -2454,6 +2456,7 @@ private fun OverWaveCanvas(
     val backIdx = 42
 
     Canvas(modifier = modifier) {
+        val angle = phase?.value ?: 0f
         val step = size.width / barCount
         val barW = (step * 0.54f).coerceAtLeast(2f)
         val midY = size.height * 0.5f
@@ -2466,7 +2469,7 @@ private fun OverWaveCanvas(
         }
 
         for (i in 0 until barCount) {
-            val breath = 0.92f + 0.08f * sin(phase + i * 0.35f)
+            val breath = 0.92f + 0.08f * sin(angle + i * 0.35f)
             val (hFrac, color) = when {
                 i < cutIdx -> loud(i, 1f) * breath to palette.stone
                 i < backIdx -> 0.08f to palette.ink3.copy(alpha = 0.4f)
@@ -3337,7 +3340,7 @@ fun FlowSubPage(onBack: () -> Unit, pick: String? = null, pickKey: Int = 0) {
             title = "流转",
             scrolled = scrolled,
             onBack = onBack,
-            onScrollTop = { flowScope.launch { listState.animateScrollToItem(0) } },
+            onScrollTop = { flowScope.launch { listState.scrollToPageItem(0) } },
             modifier = Modifier.align(Alignment.TopCenter),
         )
     }
@@ -3766,7 +3769,7 @@ internal fun ListeningAbout(back: () -> Unit) {
             title = "关于",
             scrolled = scrolled,
             onBack = back,
-            onScrollTop = { aboutScope.launch { listState.animateScrollToItem(0) } },
+            onScrollTop = { aboutScope.launch { listState.scrollToPageItem(0) } },
             modifier = Modifier.align(Alignment.TopCenter),
         )
     }
@@ -5592,14 +5595,15 @@ fun SettingsSubPage(
                 if (listState.layoutInfo.visibleItemsInfo.any { it.key == target.listItemKey }) break
                 val lastIdx = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
                 if (lastIdx >= listState.layoutInfo.totalItemsCount - 1) break
-                listState.animateScrollBy(step)
+                if (android.animation.ValueAnimator.areAnimatorsEnabled()) listState.animateScrollBy(step)
+                else listState.scrollBy(step)
                 withFrameNanos {}
             }
             val item = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == target.listItemKey }
             if (item != null) {
-                listState.animateScrollToItem(item.index)
+                listState.scrollToPageItem(item.index)
                 withFrameNanos {}
-                delay(180)
+                if (android.animation.ValueAnimator.areAnimatorsEnabled()) delay(180)
                 requester?.bringIntoView()
             }
         } catch (ce: CancellationException) {
@@ -7131,9 +7135,7 @@ FolderSettingCard(
                                 SubAddressField(label = "小米账号 / 手机号 / 邮箱", value = xiaomiPwUser, onValueChange = { xiaomiPwUser = it })
                                 SubPasswordField(label = "密码", value = xiaomiPwPass, onValueChange = { xiaomiPwPass = it })
                                 if (xiaomiPwChallenge == "need_captcha") {
-                                    val capBmp = remember(xiaomiPwCaptchaBytes) {
-                                        xiaomiPwCaptchaBytes?.let { runCatching { android.graphics.BitmapFactory.decodeByteArray(it, 0, it.size) }.getOrNull() }
-                                    }
+                                    val capBmp = rememberCaptcha(xiaomiPwCaptchaBytes)
                                     if (capBmp != null) {
                                         Image(
                                             bitmap = capBmp.asImageBitmap(),
@@ -10044,7 +10046,7 @@ PushAudioCard(app, expanded = isExpanded("push"), onExpand = { expandedMap["push
                 val next = if (selectedGroup == key && key != "all") "all" else key
                 setDeckTab("group", next)
                 if (listState.firstVisibleItemIndex > 1 || listState.firstVisibleItemScrollOffset > 120) {
-                    scope.launch { listState.animateScrollToItem(0) }
+                    scope.launch { listState.scrollToPageItem(0) }
                 }
             },
         )
@@ -10055,7 +10057,7 @@ PushAudioCard(app, expanded = isExpanded("push"), onExpand = { expandedMap["push
         title = "设置",
         scrolled = topBarScrolled,
         onBack = onBack,
-        onScrollTop = { scope.launch { listState.animateScrollToItem(0) } },
+        onScrollTop = { scope.launch { listState.scrollToPageItem(0) } },
         modifier = Modifier.align(Alignment.TopCenter),
     )
 
@@ -10063,7 +10065,7 @@ PushAudioCard(app, expanded = isExpanded("push"), onExpand = { expandedMap["push
         visible = showBackToTop,
         modifier = Modifier.align(Alignment.TopEnd).statusBarsPadding()
             .padding(end = DesignTokens.Layout.gutterDp, top = DesignTokens.Layout.spaceMdDp),
-        onClick = { scope.launch { listState.animateScrollToItem(0) } },
+        onClick = { scope.launch { listState.scrollToPageItem(0) } },
     )
 
     // 运行日志弹窗（1:1 对齐 OpsCards.tsx LogsSheet + ops.css）
@@ -10446,7 +10448,8 @@ private fun SettingsGroupFilterBar(
         val targetScroll = (bounds.first + bounds.second / 2f - viewportWidthPx / 2f)
             .toInt()
             .coerceIn(0, scrollState.maxValue)
-        scrollState.animateScrollTo(targetScroll)
+        if (android.animation.ValueAnimator.areAnimatorsEnabled()) scrollState.animateScrollTo(targetScroll)
+        else scrollState.scrollTo(targetScroll)
     }
 
     val pillShape = RoundedCornerShape(DesignTokens.Layout.folderPanelRadiusDp)
@@ -11618,6 +11621,7 @@ internal fun SettingPickIndexButton(
     onSelectIndex: (Int) -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    horizontalPadding: Dp = DesignTokens.Layout.gutterDp,
 ) {
     val label = options.getOrNull(selectedIndex) ?: options.firstOrNull().orEmpty()
     SettingPickCore(
@@ -11627,6 +11631,7 @@ internal fun SettingPickIndexButton(
         onSelectItem = { idx, _ -> onSelectIndex(idx) },
         modifier = modifier,
         enabled = enabled,
+        horizontalPadding = horizontalPadding,
     )
 }
 
@@ -11638,6 +11643,7 @@ private fun SettingPickCore(
     onSelectItem: (Int, String) -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    horizontalPadding: Dp = DesignTokens.Layout.gutterDp,
 ) {
     val palette = LocalPalette.current
     val density = LocalDensity.current
@@ -11676,7 +11682,7 @@ private fun SettingPickCore(
                     shape = RoundedCornerShape(DesignTokens.Layout.dockBottomMarginDp),
                 )
                 .clickable(enabled = enabled) { expanded = !expanded }
-                .padding(horizontal = DesignTokens.Layout.gutterDp, vertical = DesignTokens.Layout.playerCoverRadiusDp),
+                .padding(horizontal = horizontalPadding, vertical = DesignTokens.Layout.playerCoverRadiusDp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
@@ -12465,4 +12471,8 @@ private fun AcquireSources(items: JSONArray?, empty: String) {
             Text(row.optString("name").ifBlank { key }, color = palette.ink2, fontSize = DesignTokens.TypeSize.caption)
         }
     }
+}
+
+internal suspend fun LazyListState.scrollToPageItem(index: Int) {
+    if (android.animation.ValueAnimator.areAnimatorsEnabled()) animateScrollToItem(index) else scrollToItem(index)
 }
