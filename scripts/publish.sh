@@ -7,8 +7,18 @@
 #   scripts/publish.sh --rebuild   tests and builds again even when this commit was built
 #   scripts/publish.sh
 set -euo pipefail
+if [[ $# -gt 1 || ( $# -eq 1 && $1 != --build && $1 != --rebuild ) ]]; then
+  echo '用法：scripts/publish.sh [--build|--rebuild]' >&2
+  exit 2
+fi
 cd "$(dirname "$0")/.."
-v="$(tr -d '[:space:]' < VERSION)"; tag="v$v"; image=madrays/trackferry; repo=madrays/trackferry
+# Read up to EOF, rejecting NUL and allowing only the one trailing newline release.sh writes.
+v=
+if IFS= read -r -d '' v < VERSION; then v=; fi
+v=${v%$'\n'}
+[[ $v =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] ||
+  { echo 'VERSION 必须是 x.y.z，不带 v 或后缀' >&2; exit 2; }
+tag="v$v"; image=madrays/trackferry; repo=madrays/trackferry
 # Gradle wants JDK 17. A shell started outside a login profile often has no Java: look for it.
 if [ -z "${JAVA_HOME:-}" ] || [ ! -x "$JAVA_HOME/bin/java" ]; then
   for j in /opt/homebrew/opt/openjdk@17 /usr/local/opt/openjdk@17 "$(/usr/libexec/java_home -v 17 2>/dev/null || true)"; do
@@ -78,7 +88,7 @@ bash scripts/build-windows-client.sh --check
 step 测试
 rm -f "$built"
 # 只跑还没对这份内容跑过的检查。网页照样重新构建，程序要把它嵌进去。
-if [ "${1:-}" = --rebuild ]; then scripts/verify.sh --force; else scripts/verify.sh; fi
+if [ "${1:-}" = --rebuild ]; then scripts/verify-release.sh --force; else scripts/verify-release.sh; fi
 (cd web && npm ci --no-audit --no-fund && npm run build)
 
 step 构建
@@ -133,28 +143,39 @@ fpk() {
   fnos-app/build.sh ${sign[@]+"${sign[@]}"}
 }
 
-# 四个包互不依赖，同时构建；各自的输出写进 dist/.logs，哪个失败就打出它的日志。
-step "电视、安卓、Windows、飞牛同时构建"
+# 四个包默认同时构建。串行时也保留独立子进程、日志和失败汇总。
+if [ "${TRACKFERRY_SERIAL_BUILDS:-}" = 1 ]; then
+  step "电视、安卓、Windows、飞牛依次构建"
+else
+  step "电视、安卓、Windows、飞牛同时构建"
+fi
 mkdir -p dist/.logs
-names=(); pids=(); started=$SECONDS
+names=(); pids=(); started=$SECONDS; failed=0
+wait_build() {
+  local name=$1
+  if wait "$2"; then
+    echo "  ✓ $name（开始构建后 $((SECONDS - started)) 秒时确认完成）"
+  else
+    failed=1
+    echo "  ✗ $name，日志末尾：" >&2
+    tail -40 "dist/.logs/$name.log" >&2
+  fi
+}
 build_bg() {
   local name=$1; shift
   ( "$@" ) > "dist/.logs/$name.log" 2>&1 &
-  names+=("$name"); pids+=($!)
+  if [ "${TRACKFERRY_SERIAL_BUILDS:-}" = 1 ]; then
+    wait_build "$name" "$!"
+  else
+    names+=("$name"); pids+=($!)
+  fi
 }
 build_bg 电视应用 tv
 build_bg 安卓应用 app
 build_bg "Windows 安装包" bash scripts/build-windows-client.sh
 build_bg 飞牛应用包 fpk
-failed=0
 for i in "${!pids[@]}"; do
-  if wait "${pids[$i]}"; then
-    echo "  ✓ ${names[$i]}（开始构建后 $((SECONDS - started)) 秒时确认完成）"
-  else
-    failed=1
-    echo "  ✗ ${names[$i]}，日志末尾：" >&2
-    tail -40 "dist/.logs/${names[$i]}.log" >&2
-  fi
+  wait_build "${names[$i]}" "${pids[$i]}"
 done
 grep -h "没有飞牛开发者证书" dist/.logs/飞牛应用包.log || true
 [ $failed = 0 ] || exit 1
@@ -223,7 +244,13 @@ for abi in armeabi-v7a arm64-v8a; do
   f="dist/trackferry-tv-$v-android-$abi.apk"
   assets+=("$f" "$f.sig")
 done
-if have="$(gh release view "$tag" -R "$repo" --json assets --jq '.assets[].name' 2>/dev/null)"; then
+if have="$(gh release view "$tag" -R "$repo" --json assets,isDraft,isPrerelease \
+    --jq '"\(.isDraft) \(.isPrerelease)", .assets[]?.name' 2>/dev/null)"; then
+  # Both flags must be explicitly false before touching an existing Release.
+  if [[ ${have%%$'\n'*} != 'false false' ]]; then
+    echo "$tag 为草稿、预发布或状态不明，未修改该 Release，未同步下载镜像" >&2
+    exit 1
+  fi
   missing=0
   for f in "${assets[@]}"; do grep -qx "$(basename "$f")" <<< "$have" || missing=1; done
   if [ $missing = 1 ]; then retry gh release upload "$tag" -R "$repo" --clobber "${assets[@]}"; else echo "Release 已存在"; fi
@@ -232,3 +259,5 @@ else
   scripts/release-body.sh "$v" > dist/release-notes.md # a file: a retry reads it again
   retry gh release create "$tag" -R "$repo" --verify-tag --title "TrackFerry $v" --notes-file dist/release-notes.md "${assets[@]}"
 fi
+
+scripts/after-publish.sh "$v"

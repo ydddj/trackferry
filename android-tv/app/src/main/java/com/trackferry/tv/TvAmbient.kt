@@ -1,11 +1,10 @@
 package com.trackferry.tv
 
-import androidx.compose.runtime.DisposableEffect
 import android.graphics.Bitmap
 import android.graphics.ComposeShader
 import android.graphics.PorterDuff
 import android.os.Build
-import androidx.compose.ui.graphics.ShaderBrush
+import android.os.Process
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
@@ -14,7 +13,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -27,6 +28,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.ShaderBrush
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.rotate
@@ -112,7 +114,22 @@ internal fun rememberSoftened(cover: Bitmap?): ImageBitmap? {
     return soft
 }
 
-private class CachedStageBrushes {
+internal enum class GlowMode(val label: String) {
+    Auto("自动"), Compatible("兼容"), Full("完整");
+
+    // API 28 以前硬件加速不支持在 ComposeShader 里使用两个同类渐变，手动也不能开启。
+    val available get() = this != Full || Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+
+    // 发白反馈来自 32 位包，自动档让 32 位进程沿用 1.32 的两次绘制，避开可能的驱动问题。
+    // 按进程而非设备支持的 ABI 判断。内存和动效档位不能说明着色器是否兼容。
+    val combineGlows get() = Full.available && when (this) {
+        Auto -> Process.is64Bit()
+        Compatible -> false
+        Full -> true
+    }
+}
+
+private class CachedStageBrushes(private val combineGlows: Boolean) {
     var size: Size = Size.Zero
     var color: Color = Color.Unspecified
     var primaryGlow: Brush? = null
@@ -137,8 +154,7 @@ private class CachedStageBrushes {
             center = Offset(size.width * .16f, size.height * .96f),
             radius = size.width * .84f,
         )
-        // 旧版硬件加速不支持合并两个同类着色器，保留原来的两次绘制。
-        if (Build.VERSION.SDK_INT >= 28) {
+        if (combineGlows) {
             primaryGlow = ShaderBrush(ComposeShader((primaryBrush as ShaderBrush).createShader(size),
                 (secondaryBrush as ShaderBrush).createShader(size), PorterDuff.Mode.SRC_OVER))
             secondaryGlow = null
@@ -149,6 +165,22 @@ private class CachedStageBrushes {
     }
 }
 
+// 设置的两栏文字直接铺在背景上。换封面时取 64×64 模糊小图的亮度 P85，
+// 让大片亮色触发暗幕，避免深色封面上的白字或标志压暗整页。
+internal fun settingsShade(image: ImageBitmap?): Float {
+    if (image == null) return 0f
+    val pixels = IntArray(image.width * image.height)
+    image.readPixels(pixels)
+    val brightness = FloatArray(pixels.size) { i ->
+        val c = Color(pixels[i])
+        (.2126f * c.red + .7152f * c.green + .0722f * c.blue) * c.alpha
+    }
+    brightness.sort()
+    val p85 = brightness[(brightness.lastIndex * .85f).toInt()]
+    // 中亮的黄绿封面也会和右上光晕叠亮。深色封面保持原样。
+    return ((p85 - .40f) * .9f).coerceIn(0f, .40f)
+}
+
 /**
  * 整屏双色电影舞台背景（全分辨率原生 GPU 矢量渐变，无限清晰、零拉伸色带）：
  * - 颜色过渡、模糊封面淡入淡出与漂移全部在绘制阶段读取，运行期间 0 Composable 重组；
@@ -156,18 +188,21 @@ private class CachedStageBrushes {
  * - 未播歌时彻底停掉 60fps 空转循环，播歌时按 ~24fps 优雅推进慢速漂移光影。
  */
 @Composable
-internal fun AmbientStage(cover: Bitmap?, tone: Color, playing: Boolean, modifier: Modifier = Modifier, focus: Offset = Offset(.30f, .40f), sample: Boolean = true) {
-    val soft = rememberSoftened(cover)
+internal fun AmbientStage(cover: Bitmap?, tone: Color, playing: Boolean, modifier: Modifier = Modifier,
+                          focus: Offset = Offset(.30f, .40f), sample: Boolean = true, settings: Boolean = false) {
     val rich = remember(tone) { enrichStageTone(tone) }
     val calm = !LocalGlassEffects.current
     val washState = animateColorAsState(rich, if (calm) androidx.compose.animation.core.snap() else tween(520), label = "stage tone")
     DisposableEffect(washState) { PageLight.wash = washState; onDispose { } }
 
+    val soft = rememberSoftened(cover)
     val driftState = remember { mutableFloatStateOf(0f) }
     val pulseState = remember { mutableFloatStateOf(0f) }
 
     val prevSoft = remember { mutableStateOf<ImageBitmap?>(null) }
     val currSoft = remember { mutableStateOf<ImageBitmap?>(null) }
+    val previousShade = if (settings) remember(prevSoft.value) { settingsShade(prevSoft.value) } else 0f
+    val currentShade = if (settings) remember(currSoft.value) { settingsShade(currSoft.value) } else 0f
     val softFade = remember { Animatable(1f) }
     LaunchedEffect(soft, calm) {
         if (currSoft.value === soft && !calm) return@LaunchedEffect
@@ -193,7 +228,8 @@ internal fun AmbientStage(cover: Bitmap?, tone: Color, playing: Boolean, modifie
         pulseState.floatValue = p + (low - p) * if (motion.tier == MotionTier.Reduced) 1f - (1f - blend).pow(dt / .04f) else blend
     }
 
-    val glowCache = remember(focus) { CachedStageBrushes() }
+    val glowMode by ScreenSettings.glow.collectAsState()
+    val glowCache = remember(focus, glowMode) { CachedStageBrushes(glowMode.combineGlows) }
     Box(
         modifier.fillMaxSize().drawWithCache {
             val leftScrim = Brush.horizontalGradient(
@@ -229,6 +265,8 @@ internal fun AmbientStage(cover: Bitmap?, tone: Color, playing: Boolean, modifie
                 // 完全透明的区域不必混合，仍按整屏坐标计算渐变。
                 drawRect(leftScrim, size = Size(size.width * .58f, size.height))
                 drawRect(bottomScrim, Offset(0f, size.height * .55f), Size(size.width, size.height * .45f))
+                val shade = previousShade * (1f - sf) + currentShade * sf
+                if (shade > 0f) drawRect(StageVoid, alpha = shade)
             }
         },
     )

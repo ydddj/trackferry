@@ -291,7 +291,8 @@ internal fun TvLibraryScreen(
         val short = maxHeight < 450.dp
         val innerEnd = maxWidth - gutter
         val art = rememberArtwork(nas, selected?.cover.orEmpty(), large = true)
-        LibraryAmbientBackdrop(nas, player, state, selected, section, art)
+        val settings = selected == null && discover == null && carPage == null && section == TvSection.Mine
+        LibraryAmbientBackdrop(nas, player, state, selected, section, art, settings)
         val context = LocalContext.current
         if (car != null) LaunchedEffect(Unit) { KeepAlerts.watch(context.applicationContext) }
         val fresh by KeepAlerts.hint.collectAsState()
@@ -336,7 +337,6 @@ internal fun TvLibraryScreen(
                 }
             }
             // 列表铺到屏幕底，到胶囊上沿淡完；首页没有胶囊，不用让。设置页整个停在胶囊上面，不用淡
-            val settings = selected == null && discover == null && carPage == null && section == TvSection.Mine
             val dock = remember { DockRoom() }
             Box(Modifier.weight(1f).fillMaxWidth()) {
             CompositionLocalProvider(LocalDock provides dock) { BoxWithConstraints(Modifier.fillMaxSize().then(if (settings) Modifier else Modifier.dockClear(dock))) {
@@ -388,6 +388,7 @@ private fun LibraryAmbientBackdrop(
     selected: Collection?,
     section: TvSection,
     selectedArt: android.graphics.Bitmap?,
+    settings: Boolean,
 ) {
     // 焦点染色防抖（180ms）：遥控器快速翻卡片时不解码、不切色；停稳后仅切换全分辨率双色光晕，
     // 不反复对焦点封面跑 3 轮 CPU 模糊与旋转大图淡入淡出，切卡顺滑且零掉帧。
@@ -430,7 +431,7 @@ private fun LibraryAmbientBackdrop(
             else -> enrichStageTone(sectionTone)
         }
     }
-    AmbientStage(coverBackdrop, tone, heard.playing, focus = Offset(.24f, .42f))
+    AmbientStage(coverBackdrop, tone, heard.playing, focus = Offset(.24f, .42f), settings = settings)
 }
 
 // ——— Home ———
@@ -1667,7 +1668,7 @@ private fun TrackBrowser(
     fun downloadAllOnline() {
         val onlineList = tracks.orEmpty().filter { it.id <= 0 && (taskOf(it)?.status.let { st -> st == null || st == "failed" }) }
         if (onlineList.isEmpty() || batchAcquiring) {
-            if (onlineList.isEmpty()) batchNote = "列表里的在线歌曲都已在队列或曲库中"
+            if (onlineList.isEmpty()) batchNote = "列表里的在线歌曲都已排队或保存"
             return
         }
         batchAcquiring = true
@@ -1736,9 +1737,9 @@ private fun TrackBrowser(
                     val task = if (track.id <= 0) taskOf(track) else null
                     val missKey = track.online.ifBlank { "${track.title}\u0000${track.artist}" }
                     val dl = when {
-                        missed[missKey] == true -> "重试"
-                        task != null -> task.label
-                        canGet -> ""
+                        missed[missKey] == true -> AcquireHint.Retry
+                        task != null -> task.hint
+                        canGet -> AcquireHint.Available
                         else -> null
                     }
                     TvTrackRow(nas, track, Modifier.then(if (i == restore) Modifier.focusRequester(prior) else Modifier).onFocusChanged {
@@ -1756,7 +1757,7 @@ private fun TrackBrowser(
 @Composable
 internal fun TvTrackRow(nas: NasConnection, track: NasTrack, modifier: Modifier = Modifier, index: Int? = null,
                         current: Boolean = false, playing: Boolean = false, besides: String = "", mixed: Boolean = false,
-                        download: String? = null, onDownload: () -> Unit = {},
+                        download: AcquireHint? = null, onDownload: () -> Unit = {},
                         onMore: (() -> Unit)? = null, onClick: () -> Unit) {
     val bitmap = rememberSongArt(nas, track.cover, track.title, track.artist, track.album)
     val narrow = LocalCarFrame.current?.narrow == true
@@ -1786,15 +1787,7 @@ internal fun TvTrackRow(nas: NasConnection, track: NasTrack, modifier: Modifier 
     } else {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             rowContent(modifier.weight(1f))
-            if (download != null) {
-                RowActionIcon(
-                    label = if (download.isEmpty()) "转存到曲库" else download,
-                    glyph = TvGlyph.Download,
-                    tint = if (download == "没下成" || download == "重试") Accent else Teal,
-                    text = download,
-                    onClick = onDownload,
-                )
-            }
+            if (download != null) AcquireRowAction(download, onDownload)
             if (onMore != null) {
                 RowActionIcon(
                     label = "更多操作",

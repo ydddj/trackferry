@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -320,8 +321,45 @@ func TestClientAuthAllThreeFlowsAndDeviceManagement(t *testing.T) {
 	if rec := clientCall(h, http.MethodPost, clientAPI+"/logout", pwdAuth.Token, "", nil, ""); rec.Code != http.StatusOK {
 		t.Fatalf("logout = %d: %s", rec.Code, rec.Body.String())
 	}
-	if rec := clientCall(h, http.MethodGet, clientAPI+"/outputs", pwdAuth.Token, "", nil, ""); rec.Code != http.StatusUnauthorized {
-		t.Fatalf("logged-out token should fail immediately, got %d", rec.Code)
+	for _, tc := range []struct{ path, code string }{
+		{clientAPI + "/outputs", "client_unauthorized"},
+		{"/api/me", "unauthorized"},
+	} {
+		rec, body := doJSONReq(t, h, http.MethodGet, tc.path, nil, nil, pwdAuth.Token)
+		if rec.Code != http.StatusUnauthorized || body["error"] != tc.code || rec.Header().Get("WWW-Authenticate") == "" {
+			t.Errorf("注销后 %s = %d %v，期望 401 %s 并要求重新认证", tc.path, rec.Code, body["error"], tc.code)
+		}
+	}
+}
+
+func TestClientAuthStoreUnavailable(t *testing.T) {
+	t.Parallel()
+	s, _ := newServer(t)
+	h := s.Handler()
+	// 关闭本用例的临时库，让查询报错。没有提供登录信息的请求仍应直接返回 401。
+	if err := s.Store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		path, bearer string
+		cookie       *http.Cookie
+		status       int
+		code         string
+	}{
+		{clientAPI + "/me", "test-device", nil, 503, "auth_unavailable"},
+		{clientAPI + "/live?token=test-device", "", nil, 503, "auth_unavailable"},
+		{"/api/me", "test-device", nil, 503, "auth_unavailable"},
+		{"/api/me", "", &http.Cookie{Name: sessionCookie, Value: "test-session"}, 503, "auth_unavailable"},
+		{clientAPI + "/me", "", nil, 401, "client_unauthorized"},
+		{"/api/me", "", nil, 401, "unauthorized"},
+	} {
+		rec, body := doJSONReq(t, h, http.MethodGet, tc.path, nil, tc.cookie, tc.bearer)
+		if rec.Code != tc.status || body["error"] != tc.code {
+			t.Errorf("%s = %d %v，期望 %d %s", tc.path, rec.Code, body["error"], tc.status, tc.code)
+		}
+		if tc.status == http.StatusServiceUnavailable && (rec.Header().Get("WWW-Authenticate") != "" || rec.Header().Get("Set-Cookie") != "") {
+			t.Errorf("%s 读库失败时不应要求重新认证或修改会话", tc.path)
+		}
 	}
 }
 
@@ -336,6 +374,133 @@ func issueTestClientToken(t *testing.T, h http.Handler) string {
 	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &out)
 	return out.Token
+}
+
+func TestClientPlaylistDetailIncludesLibraryMediaVersionInBothCollections(t *testing.T) {
+	t.Parallel()
+	s, _, _ := setupClientTestServer(t)
+	h := s.Handler()
+	tok := issueTestClientToken(t, h)
+	ctx := t.Context()
+	playlist, err := s.Lists.Create(ctx, "版本回归")
+	if err != nil {
+		t.Fatal(err)
+	}
+	row, ok := s.Library.ByPath("虚构专辑/song1.wav")
+	if !ok {
+		t.Fatal("missing test track")
+	}
+	get := func(path string, out any) {
+		t.Helper()
+		rec := clientCall(h, http.MethodGet, clientAPI+path, tok, "", nil, "192.168.1.99:12345")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: %d", path, rec.Code)
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), out); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := "/playlists/" + playlist.ID
+	var empty struct {
+		Entries json.RawMessage
+		Tracks  json.RawMessage
+	}
+	get(path, &empty)
+	if string(empty.Entries) != "[]" || string(empty.Tracks) != "[]" {
+		t.Fatalf("empty playlist = %s, %s", empty.Entries, empty.Tracks)
+	}
+	other, ok := s.Library.ByPath("虚构专辑/song2.wav")
+	if !ok {
+		t.Fatal("missing second test track")
+	}
+	songs := []shelf.Song{{Track: row.ID}, {Title: "不存在的曲目", Artist: "虚构歌手"}, {Track: other.ID}}
+	if _, err := s.Lists.Add(ctx, playlist.ID, songs); err != nil {
+		t.Fatal(err)
+	}
+
+	// 网页继续直接输出原始条目和曲库行，不增加客户端媒体版本。
+	req := httptest.NewRequest(http.MethodGet, "/api/lists/"+playlist.ID, nil)
+	req.SetPathValue("id", playlist.ID)
+	web := httptest.NewRecorder()
+	s.listDetail(web, req)
+	if web.Code != http.StatusOK || bytes.Contains(web.Body.Bytes(), []byte(`"media_version"`)) ||
+		!bytes.Contains(web.Body.Bytes(), []byte(row.Path)) {
+		t.Fatalf("web playlist changed: %s", web.Body.String())
+	}
+
+	check := func() {
+		t.Helper()
+		var syncPage struct{ Tracks []clientTrack }
+		get("/library/sync?since=0&limit=50", &syncPage)
+		versions := make(map[int64]string)
+		for _, track := range syncPage.Tracks {
+			versions[track.ID] = track.MediaVersion
+		}
+		if want := fmt.Sprintf("%d:%d", row.Size, row.MTimeMS); versions[row.ID] != want {
+			t.Fatalf("sync version = %q, want %q", versions[row.ID], want)
+		}
+		type song struct {
+			ID           int64
+			Path         string
+			MediaVersion string `json:"media_version"`
+		}
+		var detail struct {
+			Entries []struct {
+				Title, State string
+				Track        json.RawMessage
+			}
+			Tracks []song
+		}
+		get(path, &detail)
+		if len(detail.Entries) != 3 || len(detail.Tracks) != 2 ||
+			detail.Entries[0].Title != row.Title || detail.Tracks[0].Path != row.Path ||
+			detail.Entries[1].Track != nil || detail.Entries[1].State == shelf.StateLibrary {
+			t.Fatalf("unexpected playlist: %+v", detail)
+		}
+		for i, pos := range []int{0, 2} {
+			var entry song
+			if err := json.Unmarshal(detail.Entries[pos].Track, &entry); err != nil {
+				t.Fatal(err)
+			}
+			if entry != detail.Tracks[i] || entry.ID != songs[pos].Track ||
+				entry.MediaVersion == "" || entry.MediaVersion != versions[entry.ID] {
+				t.Fatalf("entry %d = %+v, track = %+v, sync = %v", pos, entry, detail.Tracks[i], versions)
+			}
+		}
+	}
+	check()
+	row.MTimeMS += 8901
+	if err := s.Store.SaveTracks(ctx, 2, []store.TrackRow{row}, []int64{other.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Library.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	check()
+}
+
+func TestClientPlaylistWithoutMediaVersionKeepsOriginalJSON(t *testing.T) {
+	for _, entries := range [][]shelf.Entry{
+		nil, {},
+		{
+			{State: shelf.StateOnline, Key: "demo:1", Title: "在线"},
+			{State: shelf.StateLibrary, Track: &store.TrackRow{ID: 2, Path: "虚构/无时间.flac"}},
+			{State: shelf.StateMissing, Title: "缺歌"},
+		},
+	} {
+		clientEntries, clientTracks := clientListTracks(entries)
+		before, err := json.Marshal([]any{entries, tracksOf(entries)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		after, err := json.Marshal([]any{clientEntries, clientTracks})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(before, after) {
+			t.Fatalf("playlist changed: %s -> %s", before, after)
+		}
+	}
 }
 
 func TestClientLibrarySyncFullIncrementalAndStale(t *testing.T) {
