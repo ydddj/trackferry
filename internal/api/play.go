@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"trackferry/internal/diagnosis"
 	"trackferry/internal/library"
 	"trackferry/internal/listrules"
 	"trackferry/internal/lists"
@@ -20,6 +21,7 @@ import (
 	"trackferry/internal/online"
 	"trackferry/internal/routing"
 	"trackferry/internal/store"
+	"trackferry/internal/stream"
 	"trackferry/internal/takeover"
 	"trackferry/internal/xiaomi"
 )
@@ -52,7 +54,7 @@ func (s *Server) speaker(w http.ResponseWriter, r *http.Request, id string) (sto
 		return d, false
 	}
 	if err := s.Stream.Ready(); err != nil {
-		writeError(w, http.StatusConflict, "no_public_url", "音箱不知道从哪里取歌：在「设置 → 小爱音箱 → 取歌地址」里填上音箱能访问到的地址")
+		writeError(w, http.StatusConflict, "no_public_url", "音箱不知道从哪里取歌：在「设置 → 小爱音箱 → 音箱取歌地址」里填上音箱能访问到的地址")
 		return d, false
 	}
 	return d, true
@@ -86,6 +88,7 @@ type playRequest struct {
 
 // play sends a list, or an online song, to a speaker.
 func (s *Server) play(w http.ResponseWriter, r *http.Request) {
+	r = r.WithContext(takeover.PlaybackRequest(r.Context()))
 	var req playRequest
 	// A row of up to maxSongs songs with their names: more than the 16 KiB of other requests.
 	if !readJSONLimit(w, r, &req, 256<<10) {
@@ -105,15 +108,31 @@ func (s *Server) playOn(w http.ResponseWriter, r *http.Request, d store.Device, 
 		s.playSongs(w, r, d, req.List, req.Start, req.Songs)
 		return
 	}
+	// Queue edits bypass Start. Check after lookup and before changing the list.
+	canQueue := func() bool {
+		if err := s.Dispatcher.CheckPlayback(r.Context(), d.DeviceID); err != nil {
+			writeError(w, http.StatusConflict, "no_audio", err.Error())
+			return false
+		}
+		return true
+	}
 	if req.Source == "track" {
+		if !s.allowPushTrack(w, req.Track) {
+			return
+		}
 		rt, ok := s.Dispatcher.SpeakerRouter(r.Context(), d.DeviceID, s.Router).Next(req.Track, "")
 		if !ok {
 			writeError(w, http.StatusNotFound, "no_track", "这首歌暂时读不到")
 			return
 		}
-		if (req.Next || req.Last) && s.Dispatcher.QueueTrack(d.DeviceID, req.Track, req.Next) {
-			writeJSON(w, http.StatusOK, map[string]bool{"queued": true})
-			return
+		if req.Next || req.Last {
+			if !canQueue() {
+				return
+			}
+			if s.Dispatcher.QueueTrack(d.DeviceID, req.Track, req.Next) {
+				writeJSON(w, http.StatusOK, map[string]bool{"queued": true})
+				return
+			}
 		}
 		s.answerRun(w, r, d)(s.Dispatcher.Push(r.Context(), d, rt))
 		return
@@ -139,6 +158,9 @@ func (s *Server) playOn(w http.ResponseWriter, r *http.Request, d store.Device, 
 		if len(w0.Artist) > 300 {
 			w0.Artist = ""
 		}
+		if !canQueue() {
+			return
+		}
 		queued, err := s.Dispatcher.Want(d.DeviceID, w0)
 		if err != nil {
 			writeError(w, http.StatusConflict, "full", err.Error())
@@ -160,11 +182,11 @@ func (s *Server) playOn(w http.ResponseWriter, r *http.Request, d store.Device, 
 		// Picked by hand: asked again even when it did not play a while ago.
 		found, err := s.Router.TakeOnline(online.Fresh(r.Context()), req.ID, req.Title, req.Artist)
 		if errors.Is(err, online.ErrGone) {
-			writeError(w, http.StatusNotFound, "gone", err.Error())
+			writeProblem(w, 404, "gone", err.Error(), online.Failure(req.ID, err, "手动点歌 · HTTP 404"))
 			return
 		}
 		if err != nil {
-			writeError(w, http.StatusBadGateway, "no_audio", "这首放不了："+err.Error())
+			writeProblem(w, 502, "no_audio", "这首放不了："+err.Error(), online.Failure(req.ID, err, "手动点歌 · HTTP 502"))
 			return
 		}
 		if !s.requireHomeControl(w, r) {
@@ -184,7 +206,7 @@ func (s *Server) playOn(w http.ResponseWriter, r *http.Request, d store.Device, 
 	}
 	answer := s.answerRun(w, r, d) // who had the speaker, before it changes hands
 	key, rules := s.playlistScope(r, req.Source, req.ID, req.Only)
-	scope := takeover.Continuation{}
+	scope := takeover.Continuation{OnSkipped: reportSkipped(w)}
 	if rules.Ordered || req.Source == "folder" && req.FromStart {
 		scope.Mode = takeover.ModeOrder
 	} else if req.Source == "library_random" {
@@ -198,10 +220,7 @@ func (s *Server) playOn(w http.ResponseWriter, r *http.Request, d store.Device, 
 		return
 	}
 	pos := req.Position
-	if at < 0 && req.FromStart && req.Source == "folder" {
-		at, pos = 0, 0
-	}
-	if at < 0 && pos == 0 {
+	if at < 0 && !req.FromStart && pos == 0 {
 		if idx, savedPos, ok := resumeStart(songs, s.resumeOf(r.Context(), key, rules, songs)); ok {
 			at, pos = idx, savedPos
 			scope.Resumed = true
@@ -210,7 +229,8 @@ func (s *Server) playOn(w http.ResponseWriter, r *http.Request, d store.Device, 
 	if !s.requireHomeControl(w, r) {
 		return
 	}
-	run, err := s.Dispatcher.PlayCollection(r.Context(), d, list, itemsOf(songs), at, time.Duration(pos)*time.Millisecond, scope)
+	items := itemsOf(songs)
+	run, err := s.Dispatcher.PlayCollection(r.Context(), d, list, items, at, time.Duration(pos)*time.Millisecond, scope)
 	if errors.Is(err, online.ErrGone) {
 		writeError(w, http.StatusNotFound, "gone", err.Error())
 		return
@@ -233,7 +253,7 @@ func (s *Server) playSongs(w http.ResponseWriter, r *http.Request, d store.Devic
 	Artist  string `json:"artist"`
 }) {
 	list = strings.TrimSpace(list)
-	if len(songs) == 0 || len(songs) > maxSongs || start < 0 || start >= len(songs) || list == "" || len(list) > 300 {
+	if len(songs) == 0 || len(songs) > maxSongs || start < -1 || start >= len(songs) || list == "" || len(list) > 300 {
 		writeError(w, http.StatusBadRequest, "bad_list", "要放的歌说不清")
 		return
 	}
@@ -257,12 +277,15 @@ func (s *Server) playSongs(w http.ResponseWriter, r *http.Request, d store.Devic
 		}
 		items = append(items, takeover.Item{Online: x.Key, Title: x.Title, Artist: x.Artist})
 	}
-	if at < 0 {
+	if len(items) == 0 || start >= 0 && at < 0 {
 		writeError(w, http.StatusConflict, "track_moved", "这首已不在曲库里，刷新后再试")
 		return
 	}
 	answer := s.answerRun(w, r, d) // who had the speaker, before it changes hands
-	run, err := s.Dispatcher.PlayItems(r.Context(), d, list, items, at)
+	run, err := s.Dispatcher.PlayCollection(r.Context(), d, list, items, at, 0, takeover.Continuation{OnSkipped: reportSkipped(w)})
+	if outputError(w, err) {
+		return
+	}
 	if errors.Is(err, online.ErrGone) {
 		writeError(w, http.StatusNotFound, "gone", err.Error())
 		return
@@ -276,13 +299,20 @@ func (s *Server) playSongs(w http.ResponseWriter, r *http.Request, d store.Devic
 
 // following draws what follows songs that were not picked as a whole, as the settings say.
 func (s *Server) following(n int) []int64 {
-	return takeover.Following(context.Background(), s.Store, s.Library, n)
+	return takeover.Following(context.Background(), s.Store, s.Library, n, nil)
+}
+
+func (s *Server) outputCheck(kept bool) func(store.TrackRow) error {
+	if kept {
+		return s.Stream.PushError
+	}
+	return nil
 }
 
 // withRandom has random songs follow one, as the settings say.
-func (s *Server) withRandom(first int64) []int64 {
+func (s *Server) withRandom(first int64, kept bool) []int64 {
 	ids := []int64{first}
-	for _, id := range s.following(listrules.Follow) {
+	for _, id := range takeover.Following(context.Background(), s.Store, s.Library, listrules.Follow, s.outputCheck(kept)) {
 		if id != first {
 			ids = append(ids, id)
 		}
@@ -291,46 +321,14 @@ func (s *Server) withRandom(first int64) []int64 {
 }
 
 // collect lists the songs of something that can be played through.
-func (s *Server) collect(w http.ResponseWriter, r *http.Request, source, id, name string, picks []int64, order string) (list string, ids []int64, ok bool) {
-	return s.collectTracks(w, r, source, id, name, picks, order, true)
-}
-
-func (s *Server) collectTracks(w http.ResponseWriter, r *http.Request, source, id, name string, picks []int64, order string, deduplicate bool) (list string, ids []int64, ok bool) {
+func (s *Server) collect(w http.ResponseWriter, r *http.Request, source, id, name string, picks []int64, order string, kept bool) (list string, ids []int64, ok bool) {
 	switch source {
 	case "library_random":
-		list, ids = "曲库随机播放", s.Library.RandomIDs(listrules.Follow)
-	case "favorites":
+		list, ids = "曲库随机播放", s.Library.DrawIDs(listrules.Follow, false, s.outputCheck(kept))
+	case "favorites": // collectList has already resolved any server playlists and online favourites.
 		list = "我的收藏"
-		if s.Lists == nil {
-			tracks, _ := s.Library.Favorites(0, math.MaxInt)
-			for _, t := range tracks {
-				ids = append(ids, t.ID)
-			}
-			break
-		}
-		// The songs of the library among them; the online ones play from the list itself.
-		es, _, err := s.Lists.FavoritesView(r.Context(), id)
-		if err != nil {
-			listError(w, err)
-			return
-		}
-		slices.Reverse(es)
-		for _, t := range tracksOf(es) {
-			ids = append(ids, t.ID)
-		}
-	case "playlist":
-		if !s.hasLists(w) {
-			return
-		}
-		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-		defer cancel()
-		l, es, err := s.Lists.Playlist(ctx, id)
-		if err != nil {
-			listError(w, err)
-			return
-		}
-		list = l.Title()
-		for _, t := range tracksOf(es) {
+		tracks, _ := s.Library.Favorites(0, math.MaxInt)
+		for _, t := range tracks {
 			ids = append(ids, t.ID)
 		}
 	case "artist":
@@ -361,7 +359,7 @@ func (s *Server) collectTracks(w http.ResponseWriter, r *http.Request, source, i
 			}
 		}
 		if len(ids) > 0 && strings.TrimSpace(name) == "" { // the draw goes on as anything else not picked as a whole
-			for _, id := range s.withRandom(ids[0])[1:] {
+			for _, id := range s.withRandom(ids[0], kept)[1:] {
 				if !slices.Contains(ids, id) {
 					ids = append(ids, id)
 				}
@@ -371,17 +369,12 @@ func (s *Server) collectTracks(w http.ResponseWriter, r *http.Request, source, i
 		writeError(w, http.StatusBadRequest, "bad_source", "不支持这种播放来源")
 		return
 	}
-	if deduplicate {
-		seen := make(map[int64]bool, len(ids))
-		unique := make([]int64, 0, len(ids))
-		for _, id := range ids {
-			if !seen[id] {
-				unique = append(unique, id)
-				seen[id] = true
-			}
-		}
-		ids = unique
-	}
+	seen := make(map[int64]bool, len(ids))
+	ids = slices.DeleteFunc(ids, func(id int64) bool {
+		duplicate := seen[id]
+		seen[id] = true
+		return duplicate
+	})
 	if len(ids) == 0 {
 		writeError(w, http.StatusNotFound, "empty", list+"里没有可放的歌")
 		return
@@ -394,6 +387,9 @@ func (s *Server) collectTracks(w http.ResponseWriter, r *http.Request, source, i
 func (s *Server) answerRun(w http.ResponseWriter, r *http.Request, d store.Device) func(store.TakeoverRun, error) {
 	me, had := s.who(r), s.Dispatcher.By(d.DeviceID)
 	return func(run store.TakeoverRun, err error) {
+		if outputError(w, err) {
+			return
+		}
 		if err != nil {
 			writeError(w, http.StatusConflict, "no_audio", err.Error())
 			return
@@ -402,8 +398,9 @@ func (s *Server) answerRun(w http.ResponseWriter, r *http.Request, d store.Devic
 		run.DeviceName = firstNonEmpty(d.Alias, d.Name)
 		writeJSON(w, http.StatusAccepted, struct {
 			store.TakeoverRun
-			Took string `json:"took,omitempty"` // the browser whose song this one replaced
-		}{run, took(me, had)})
+			Skipped int    `json:"skipped,omitempty"`
+			Took    string `json:"took,omitempty"` // the browser whose song this one replaced
+		}{run, skippedCount(w), took(me, had)})
 	}
 }
 
@@ -633,4 +630,36 @@ func (s *Server) librarySearchOnline(w http.ResponseWriter, r *http.Request) {
 		more = more || o.Found >= searchPage
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"songs": songs, "sources": outs, "page": pn, "more": more && pn < 10})
+}
+
+func skippedCount(w http.ResponseWriter) int {
+	n, _ := strconv.Atoi(w.Header().Get("X-TrackFerry-Skipped"))
+	return n
+}
+
+func (s *Server) allowPushTrack(w http.ResponseWriter, id int64) bool {
+	if id <= 0 || s.Library == nil {
+		return true
+	}
+	if err := s.Library.Snapshot().PushError(id, s.Stream.PushError); err != nil {
+		writeError(w, 409, "cannot_push", err.Error())
+		return false
+	}
+	return true
+}
+
+func reportSkipped(w http.ResponseWriter) func(int) {
+	return func(n int) { w.Header().Set("X-TrackFerry-Skipped", strconv.Itoa(n)) }
+}
+
+func outputError(w http.ResponseWriter, err error) bool {
+	if !errors.Is(err, stream.ErrUnsupported) && !errors.Is(err, stream.ErrPending) && !errors.Is(err, stream.ErrConversion) {
+		return false
+	}
+	if errors.Is(err, stream.ErrConversion) {
+		writeProblem(w, 409, "cannot_push", err.Error(), diagnosis.Conversion("准备兼容副本失败，未下发原件。"))
+		return true
+	}
+	writeError(w, http.StatusConflict, "cannot_push", err.Error())
+	return true
 }

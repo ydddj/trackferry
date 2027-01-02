@@ -39,11 +39,6 @@ public sealed partial class MainWindow : Window
     private bool _isUserSeekingBar;
     private double _barScrubSeconds;
     private string? _seekTrackId;
-    private DateTimeOffset? _sleepTimerEndUtc
-    {
-        get => _services.PlaybackStore.SleepUntil;
-        set => _services.PlaybackStore.SleepUntil = value;
-    }
     private bool _isSidebarCollapsed;
     private readonly GridLength _sidebarWidth;
     private string? _lastTrackId;
@@ -54,6 +49,13 @@ public sealed partial class MainWindow : Window
     {
         InitializeComponent();
         _sidebarWidth = SidebarCol.Width;
+        ArtworkLayer.Children.Add(_artwork);
+        RootShell.SizeChanged += (_, _) => QueueArtworkLayout();
+        BarCoverBox.Loaded += (_, _) => PositionArtwork();
+        FloatingPlayerCapsule.SizeChanged += (_, _) => QueueArtworkLayout();
+        ConfigurePanelMotion();
+        Motion.Settings.AnimationsEnabledChanged += OnPanelMotionChanged;
+        Closed += (_, _) => Motion.Settings.AnimationsEnabledChanged -= OnPanelMotionChanged;
 
         _hwnd = WindowNative.GetWindowHandle(this);
         var windowId = Microsoft.UI.Win32Interop.GetWindowIdFromWindow(_hwnd);
@@ -105,10 +107,11 @@ public sealed partial class MainWindow : Window
         _clockSyncTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(80) };
         _clockSyncTimer.Tick += OnClockSyncTick;
         _clockSyncTimer.Start();
+        AttachSleepTimer();
 
         ApplyThemePreset(_services.ThemeManager.CurrentPreset);
         SidebarCard.Visibility = Visibility.Collapsed;
-        FloatingPlayerCapsule.Visibility = Visibility.Collapsed;
+        FloatingPlayerCapsule.Visibility = ArtworkLayer.Visibility = Visibility.Collapsed;
         _services.Mv.Changed += OnMvChanged;
         Closed += (_, _) => _services.Mv.Changed -= OnMvChanged;
         GlobalCommentsDrawer.IsOpenChanged += (_, open) => _immersiveOverlayPage?.SetCommentsDrawerOpen(open);
@@ -138,10 +141,6 @@ public sealed partial class MainWindow : Window
     public void ShowToast(string message, ToastKind kind)
     {
         if (string.IsNullOrWhiteSpace(message)) return;
-        _toastCts?.Cancel();
-        _toastCts = new CancellationTokenSource();
-        var token = _toastCts.Token;
-
         var p = _services.ThemeManager.CurrentPalette;
         (FloatingToastIcon.Glyph, FloatingToastIcon.Foreground) = kind switch
         {
@@ -150,6 +149,26 @@ public sealed partial class MainWindow : Window
             _ => ("\uE946", new SolidColorBrush(p.Stone)),
         };
         FloatingToastText.Text = message;
+        DisplayToast(kind == ToastKind.Error ? 4200 : 2600);
+    }
+
+    private void DismissToast()
+    {
+        _toastCts?.Cancel();
+        FloatingToastBanner.Visibility = Visibility.Collapsed;
+        PlaylistToastRows.Children.Clear();
+    }
+
+    private void DisplayToast(int stay, bool playlist = false)
+    {
+        _toastCts?.Cancel();
+        _toastCts = new CancellationTokenSource();
+        var token = _toastCts.Token;
+        FloatingToastBanner.IsHitTestVisible = playlist;
+        FloatingToastBanner.Margin = new Thickness(0, playlist ? DesignTokens.Gutter * 3 : 8, 0, 0);
+        FloatingToastMessage.Visibility = playlist ? Visibility.Collapsed : Visibility.Visible;
+        PlaylistToastScroll.Visibility = playlist ? Visibility.Visible : Visibility.Collapsed;
+        if (!playlist) PlaylistToastRows.Children.Clear();
 
         var wasHidden = FloatingToastBanner.Visibility != Visibility.Visible || FloatingToastBanner.Opacity < 0.5;
         if (wasHidden)
@@ -160,8 +179,11 @@ public sealed partial class MainWindow : Window
             FloatingToastBanner.Opacity = 0;
             FloatingToastBanner.Translation = new System.Numerics.Vector3(0, -10, 0);
             FloatingToastBanner.Visibility = Visibility.Visible;
-            FloatingToastBanner.OpacityTransition = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(180) };
-            FloatingToastBanner.TranslationTransition = new Vector3Transition { Duration = TimeSpan.FromMilliseconds(240) };
+            if (Motion.Enabled)
+            {
+                FloatingToastBanner.OpacityTransition = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(180) };
+                FloatingToastBanner.TranslationTransition = new Vector3Transition { Duration = TimeSpan.FromMilliseconds(playlist ? DesignTokens.EaseOutMs : 240) };
+            }
             DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
             {
                 if (token.IsCancellationRequested) return;
@@ -170,7 +192,6 @@ public sealed partial class MainWindow : Window
             });
         }
 
-        var stay = kind == ToastKind.Error ? 4200 : 2600;
         _ = Task.Delay(stay, token).ContinueWith(t =>
         {
             if (t.IsCanceled) return;
@@ -184,7 +205,7 @@ public sealed partial class MainWindow : Window
                     if (t2.IsCanceled) return;
                     DispatcherQueue.TryEnqueue(() =>
                     {
-                        if (!token.IsCancellationRequested) FloatingToastBanner.Visibility = Visibility.Collapsed;
+                        if (!token.IsCancellationRequested) DismissToast();
                     });
                 });
             });
@@ -449,7 +470,9 @@ public sealed partial class MainWindow : Window
     /// <summary>没登录（首次、设备被移除、令牌失效）时整窗显示登录界面。</summary>
     public void ShowLoginGate()
     {
+        DismissToast();
         SidebarCard.Visibility = FloatingPlayerCapsule.Visibility = Visibility.Collapsed;
+        ArtworkLayer.Visibility = Visibility.Collapsed;
         DeviceSwitchDrawer.Visibility = RightDrawerBorder.Visibility = Visibility.Collapsed;
         GlobalPlaylistSheet.Close();
         GlobalCommentsDrawer.Close();
@@ -457,7 +480,8 @@ public sealed partial class MainWindow : Window
         ContentFrame.BackStack.Clear();
         SidebarPlaylistsStack.Children.Clear();
         _sidebarPlaylistsRequest++;
-        _sleepTimerEndUtc = null;
+        _services.PlaybackStore.CancelSleep();
+        CloseSleepMenu();
         _services.Mv.Abandon(); // 没登录了，歌也不接着放
         CloseImmersiveOverlay();
         NativeUpdateGate.Visibility = Visibility.Collapsed;
@@ -472,6 +496,7 @@ public sealed partial class MainWindow : Window
     {
         SidebarCard.Visibility = _isSidebarCollapsed ? Visibility.Collapsed : Visibility.Visible;
         FloatingPlayerCapsule.Visibility = Visibility.Visible;
+        QueueArtworkLayout();
         LoginGateHost.Visibility = Visibility.Collapsed;
         LoginGateFrame.Content = null;
         NavigateToSection("home");
@@ -527,6 +552,7 @@ public sealed partial class MainWindow : Window
             case "say":
             case "downloads":
             case "connection":
+            case "diagnostics":
             case "settings":
                 ContentFrame.Navigate(typeof(ConsoleHubPage), tag);
                 break;
@@ -543,15 +569,22 @@ public sealed partial class MainWindow : Window
         if (_immersiveOverlayPage is null)
         {
             _immersiveOverlayPage = new NowPlayingImmersivePage();
+            _immersiveOverlayPage.AttachArtwork(_artwork, StageOverlays);
+            ArtworkLayer.Children.Add(_immersiveOverlayPage.Front);
+            _immersiveOverlayPage.Loaded += (_, _) => QueueArtworkLayout();
             _immersiveOverlayPage.CollapseRequested += (_, _) => CloseImmersiveOverlay();
             ImmersiveOverlayHost.Children.Clear();
             ImmersiveOverlayHost.Children.Add(_immersiveOverlayPage);
         }
 
+        var opening = !_stageOpen;
+        _stageOpen = true;
+        StageOverlays.IsHitTestVisible = ImmersiveOverlayHost.IsHitTestVisible = true;
         _immersiveOverlayPage.ApplyThemePreset(_services.ThemeManager.CurrentPreset);
         _immersiveOverlayPage.SelectViewMode(initialTab);
         ImmersiveOverlayHost.Visibility = Visibility.Visible;
         _immersiveOverlayPage.SetRenderPaused(false);
+        if (opening) ShowStage(true);
     }
 
     /// <summary>看一首歌的 MV。从列表点开的，看完回到列表。</summary>
@@ -563,7 +596,7 @@ public sealed partial class MainWindow : Window
     private void OpenMv(Action open, Action? back = null)
     {
         if (_services.Mv.Show is not null || LoginGateHost.Visibility == Visibility.Visible || NativeUpdateGate.Visibility == Visibility.Visible) return;
-        _mvFromList = ImmersiveOverlayHost.Visibility != Visibility.Visible;
+        _mvFromList = !_stageOpen;
         _returnFromMv = _mvFromList ? back : null;
         if (_mvFromList) OpenImmersiveOverlay();
         RightDrawerBorder.Visibility = DeviceSwitchDrawer.Visibility = Visibility.Collapsed;
@@ -594,13 +627,11 @@ public sealed partial class MainWindow : Window
         _services.Mv.Close(); // 播放页收起，MV 也一起关
         SyncMvChrome(mvActive: false, dragRegion: null, highContrast: false);
         if (IsStageFullScreen) ToggleImmersiveFullScreen();
-        ImmersiveOverlayHost.Visibility = Visibility.Collapsed;
-        if (_immersiveOverlayPage is not null)
-        {
-            _immersiveOverlayPage.SetRenderPaused(true);
-            ImmersiveOverlayHost.Children.Clear();
-            _immersiveOverlayPage = null;
-        }
+        if (!_stageOpen || _immersiveOverlayPage == null) return;
+        _stageOpen = false;
+        StageOverlays.IsHitTestVisible = ImmersiveOverlayHost.IsHitTestVisible = false;
+        _immersiveOverlayPage.SetRenderPaused(true);
+        ShowStage(false);
     }
 
     public void ToggleImmersiveFullScreen(bool allDisplays = false)
@@ -608,7 +639,7 @@ public sealed partial class MainWindow : Window
         if (!IsStageFullScreen)
         {
             if (LoginGateHost.Visibility == Visibility.Visible || NativeUpdateGate.Visibility == Visibility.Visible) return;
-            if (_immersiveOverlayPage == null) OpenImmersiveOverlay();
+            if (!_stageOpen) OpenImmersiveOverlay();
             _appWindow.SetPresenter(AppWindowPresenterKind.FullScreen);
             _vm.IsImmersiveFullScreen = true;
             _immersiveOverlayPage?.SetFullScreen(true);
@@ -704,7 +735,7 @@ public sealed partial class MainWindow : Window
             BarTrackTitle.Text = track.Title;
             BarTrackSubtitle.Text = track.ArtistName;
             BarQualityBox.Visibility = Visibility.Visible;
-            BarCoverImage.Source = BrandAssets.CoverFor(track.CoverUri, track.AlbumTitle ?? track.Title);
+            _artwork.Image.Source = BrandAssets.CoverFor(track.CoverUri, track.AlbumTitle ?? track.Title);
             _services.TrayIcon?.UpdateTooltip($"TrackFerry · {track.Title} — {track.ArtistName}");
         }
         else if (track is null && _lastTrackId != null)
@@ -712,7 +743,7 @@ public sealed partial class MainWindow : Window
             _lastTrackId = null;
             BarTrackTitle.Text = "未在播放";
             BarTrackSubtitle.Text = "选一首歌播放";
-            BarCoverImage.Source = null;
+            _artwork.Image.Source = null;
             BarQualityBox.Visibility = Visibility.Collapsed;
         }
 
@@ -739,10 +770,6 @@ public sealed partial class MainWindow : Window
             BarLyricsText.Foreground = new SolidColorBrush(lyricColor);
 
         _ = store.CheckSleepAsync(() => _services.Mv.Sleep());
-        var remaining = _sleepTimerEndUtc - DateTimeOffset.UtcNow;
-        BarTimerLabel.Text = store.PauseAtEnd ? "本首" : remaining is { } left ? $"{(int)Math.Ceiling(left.TotalMinutes)}m" : "";
-        BarTimerLabel.Visibility = BarTimerLabel.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
-        ToolTipService.SetToolTip(BarTimerBtn, store.SleepTargetName is { } on ? $"睡眠暂停 · {on}" : "睡眠定时");
 
         if (_services.IsLocalPlayer)
         {
@@ -784,9 +811,10 @@ public sealed partial class MainWindow : Window
     private void UpdateRenderState()
     {
         var minimized = _appWindow.Presenter is OverlappedPresenter op && op.State == OverlappedPresenterState.Minimized;
-        var paused = minimized || !_appWindow.IsVisible || ImmersiveOverlayHost.Visibility != Visibility.Visible;
+        var paused = minimized || !_appWindow.IsVisible || !_stageOpen;
         _immersiveOverlayPage?.SetRenderPaused(paused);
         _services.SetWindowShown(!minimized && _appWindow.IsVisible);
+        UpdateSleepTimerVisibility();
         GlobalAnnouncePanel.OnWindowVisible(!minimized && _appWindow.IsVisible);
     }
 
@@ -978,7 +1006,7 @@ public sealed partial class MainWindow : Window
             body.Children.Add(remember);
             body.Children.Add(new TextBlock
             {
-                Text = "之后可在 设置 › 这台设备 里修改",
+                Text = "之后可在「设置 → 设备与安全 → 外观 → 关闭主窗口时」修改",
                 FontSize = 11.5,
                 Foreground = new SolidColorBrush(p.Ink3)
             });
@@ -1014,6 +1042,7 @@ public sealed partial class MainWindow : Window
     private void OnToggleSidebarClick(object sender, RoutedEventArgs e)
     {
         _isSidebarCollapsed = !_isSidebarCollapsed;
+        QueueArtworkLayout();
         SidebarCol.Width = _isSidebarCollapsed ? new GridLength(0) : _sidebarWidth;
         SidebarCard.Visibility = _isSidebarCollapsed ? Visibility.Collapsed : Visibility.Visible;
         ExpandSidebarBtn.Visibility = _isSidebarCollapsed ? Visibility.Visible : Visibility.Collapsed;
@@ -1150,7 +1179,7 @@ public sealed partial class MainWindow : Window
 
     private bool _batchSaving;
 
-    /// <summary>选一张歌单，把已选的歌写进去。全部写入时返回 true。</summary>
+    /// <summary>把已选歌曲写入选定的歌单，全部确认后才退出多选。</summary>
     public async Task<bool> ChoosePlaylistForTracksAsync(IReadOnlyList<TrackItem> tracks, XamlRoot? owner = null)
     {
         if (_services.IsSandboxMode || _services.LiveApiClient is not { } api) return false;
@@ -1160,12 +1189,13 @@ public sealed partial class MainWindow : Window
         {
             var targets = await PlaylistTargets.ForAsync(_services.ActiveRepository, tracks);
             if (!targets.Local) return false;
-            var lists = (await _services.ActiveRepository.GetPlaylistsAsync()).Where(targets.CanAdd).ToList();
+            var choicesForWrite = PlaylistChoice.For((await _services.ActiveRepository.GetPlaylistsAsync()).Where(targets.CanAdd)).ToList();
             var choices = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch };
-            choices.ItemsSource = lists.Select(p => $"{p.Name} · {p.DisplayTrackCount} 首").Append("新建本地歌单").ToList();
+            choices.ItemsSource = choicesForWrite.Select(p => $"{p.Title} · {p.Detail}").Append("新建本地歌单").ToList();
             var name = new TextBox { PlaceholderText = "歌单名称", MaxLength = 40 };
             var status = new TextBlock { TextWrapping = TextWrapping.Wrap };
             var creations = new PlaylistCreations();
+            var complete = false;
             var busy = false;
             var dialog = new ContentDialog
             {
@@ -1175,7 +1205,7 @@ public sealed partial class MainWindow : Window
             };
             void Update()
             {
-                var creating = choices.SelectedIndex == lists.Count;
+                var creating = choices.SelectedIndex == choicesForWrite.Count;
                 name.Visibility = creating ? Visibility.Visible : Visibility.Collapsed;
                 dialog.IsPrimaryButtonEnabled = !busy && choices.SelectedIndex >= 0 && (!creating || !string.IsNullOrWhiteSpace(name.Text));
             }
@@ -1196,29 +1226,12 @@ public sealed partial class MainWindow : Window
                 {
                     if (_services.IsSandboxMode || api != _services.LiveApiClient) { status.Text = "服务器已切换，请重新选择"; return; }
                     var title = name.Text.Trim();
-                    var target = choices.SelectedIndex < lists.Count ? lists[choices.SelectedIndex]
-                        : await creations.GetOrCreateAsync("local", title, () => _services.ActiveRepository.CreatePlaylistAsync(title, ""));
+                    IReadOnlyList<PlaylistItem> selected = choices.SelectedIndex < choicesForWrite.Count
+                        ? choicesForWrite[choices.SelectedIndex].Lists
+                        : [await creations.GetOrCreateAsync("local", title, () => _services.ActiveRepository.CreatePlaylistAsync(title, ""))];
                     if (api != _services.LiveApiClient) { status.Text = "服务器已切换，请重新选择"; return; }
-                    if (choices.SelectedIndex == lists.Count)
-                    {
-                        var index = lists.FindIndex(p => p.Id == target.Id);
-                        if (index < 0)
-                        {
-                            index = lists.Count;
-                            lists.Add(target);
-                            choices.ItemsSource = lists.Select(p => $"{p.Name} · {p.DisplayTrackCount} 首").Append("新建本地歌单").ToList();
-                        }
-                        choices.SelectedIndex = index;
-                    }
-                    var done = 0;
-                    foreach (var batch in tracks.Chunk(2000))
-                    {
-                        if (api != _services.LiveApiClient) { status.Text = $"服务器已切换，已提交 {done} 首"; return; }
-                        status.Text = $"正在提交 {done + 1}–{done + batch.Length} / {tracks.Count}";
-                        if (!await AddSelectedTracksAsync(batch, target,
-                            reason => status.Text = $"已提交 {done} 首，本批未全部完成：{reason}")) return;
-                        done += batch.Length;
-                    }
+                    complete = await AddSelectedTracksAsync(tracks, selected,
+                        (start, count) => status.Text = $"正在提交 {start + 1}–{start + count} / {tracks.Count}");
                     args.Cancel = false;
                 }
                 catch (Exception ex) { status.Text = $"未能加入歌单：{ex.Message}"; }
@@ -1230,61 +1243,9 @@ public sealed partial class MainWindow : Window
                     deferral.Complete();
                 }
             };
-            return await dialog.ShowAsync() == ContentDialogResult.Primary;
+            return await dialog.ShowAsync() == ContentDialogResult.Primary && complete;
         }
         catch (Exception ex) { ShowToast($"未能加入歌单。{ex.Message}"); return false; }
-    }
-
-    public async Task<bool> AddSelectedTracksAsync(IReadOnlyList<TrackItem> tracks, PlaylistItem target, Action<string>? onFailure = null)
-    {
-        bool Fail(string reason)
-        {
-            if (onFailure is null) ShowToast(reason);
-            else onFailure(reason);
-            return false;
-        }
-        if (_batchSaving) return Fail("上一批还在写入，请稍候");
-        if (tracks.Count > 2000) return Fail("一次最多选 2,000 首，请分批加入");
-        _batchSaving = true;
-        try
-        {
-            var client = _services.ApiClient;
-            var targets = await PlaylistTargets.ForAsync(_services.ActiveRepository, tracks);
-            if (client != _services.ApiClient || !targets.CanAdd(target))
-            {
-                return Fail("当前无法加入这张歌单，请重新选择");
-            }
-            if (tracks.Count > 1 && !_services.IsSandboxMode && _services.LiveApiClient is { } api &&
-                tracks.All(track => long.TryParse(track.Id, out var id) && id > 0))
-            {
-                ShowToast($"正在加入 {tracks.Count} 首…");
-                var result = await api.AddTracksToPlaylistAsync(target.Id, tracks);
-                if (api != _services.LiveApiClient) return Fail("服务器已切换，请重新选择");
-                if (result.Ok) ShowToast($"「{target.Name}」{result.Message}");
-                else Fail(result.Message);
-                _services.CoreRepository.NotifyPlaylistsChanged();
-                await LoadSidebarPlaylistsAsync();
-                return result.Ok;
-            }
-            var success = true;
-            var anySuccess = false;
-            foreach (var track in tracks)
-            {
-                if (client != _services.ApiClient) return Fail("服务器已切换，请重新选择");
-                var result = await targets.AddAsync(client, track, target);
-                if (_services.IsSandboxMode && result.Ok)
-                    await _services.ActiveRepository.AddTrackToPlaylistAsync(target.Id, track.Id);
-                if (result.Ok && tracks.Count == 1) ShowToast(result.Message);
-                else if (!result.Ok) return Fail(result.Message);
-                success &= result.Ok;
-                anySuccess |= result.Ok;
-            }
-            if (anySuccess && !_services.IsSandboxMode) _services.CoreRepository.NotifyPlaylistsChanged();
-            await LoadSidebarPlaylistsAsync();
-            return success;
-        }
-        catch (Exception ex) { return Fail($"未能加入歌单。{ex.Message}"); }
-        finally { _batchSaving = false; }
     }
 
     public async Task AcquireSelectedTracksAsync(Button button, IReadOnlyList<TrackItem> tracks)
@@ -1327,44 +1288,6 @@ public sealed partial class MainWindow : Window
         else OpenEqualizerPanel();
     }
 
-    private void OnOpenSleepTimerMenuClick(object sender, RoutedEventArgs e)
-    {
-        var flyout = new MenuFlyout();
-        var store = _services.PlaybackStore;
-        var target = store.ActiveOutputTarget;
-        var scope = _services.SearchScope;
-        bool local = target.Kind == OutputTargetKind.LocalDesktop;
-        var finish = new MenuFlyoutItem
-        {
-            Text = local ? "播完这首暂停" : "设备不支持精确曲终暂停",
-            IsEnabled = local && store.CurrentTrack != null && _services.Mv.Show == null
-        };
-        var current = store.CurrentTrack;
-        finish.Click += (_, _) =>
-        {
-            if (scope == _services.SearchScope && ReferenceEquals(current, store.CurrentTrack) && store.PauseAfterCurrent())
-                ShowToast("本机播完这首暂停");
-        };
-        flyout.Items.Add(finish);
-        foreach (var mins in new[] { 15, 30, 45, 60 })
-        {
-            var item = new MenuFlyoutItem { Text = $"{mins} 分钟后暂停 · {target.Name}" };
-            item.Click += (_, _) =>
-            {
-                if (scope == _services.SearchScope) store.ScheduleSleep(target, DateTimeOffset.UtcNow.AddMinutes(mins));
-            };
-            flyout.Items.Add(item);
-        }
-        if (store.SleepTargetName is { } name)
-        {
-            flyout.Items.Add(new MenuFlyoutSeparator());
-            var cancel = new MenuFlyoutItem { Text = $"取消暂停计划 · {name}" };
-            cancel.Click += (_, _) => store.CancelSleep();
-            flyout.Items.Add(cancel);
-        }
-        flyout.ShowAt(BarTimerBtn);
-    }
-
     public void SetThemeMode(ThemeModePreference mode)
         => ApplyWindowTheme(() => _services.ThemeManager.SetMode(mode, RootShell, _appWindow));
 
@@ -1404,6 +1327,9 @@ public sealed partial class MainWindow : Window
         BarAddToPlaylistBtn.Visibility = tight ? Visibility.Collapsed : Visibility.Visible;
         VolumeSlider.Visibility = tight ? Visibility.Collapsed : Visibility.Visible;
         VolumeSlider.Width = compact ? 62 : 84;
+        // 窄窗先保住歌名：音质标签让位，再窄时时间和热评也让位，它们在播放页都有。
+        BarQualityBox.MaxWidth = compact ? 0 : 136;
+        BarTimeText.Visibility = BarCommentsBtn.Visibility = tight ? Visibility.Collapsed : Visibility.Visible;
     }
 
     private void OnToggleMuteClick(object sender, RoutedEventArgs e) => _services.PlaybackStore.ToggleMute();
@@ -1471,6 +1397,10 @@ public sealed partial class MainWindow : Window
     private async Task RenderDeviceSwitchDrawerAsync()
     {
         if (!_services.CanUseHomeControl) return;
+        DrawerSpeakers.Content = _services.CanSettings ? "音箱" : "音乐闹钟";
+        DrawerSpeakers.Visibility = _services.CanSettings || _services.CanManageAnyAlarm ? Visibility.Visible : Visibility.Collapsed;
+        DrawerFlow.Visibility = _services.CanSettings ? Visibility.Visible : Visibility.Collapsed;
+        Grid.SetColumnSpan(DrawerSpeakers, _services.CanSettings ? 1 : 2);
         var palette = _services.ThemeManager.CurrentPalette;
         var store = _services.PlaybackStore;
         var targets = await _services.ActiveRepository.GetOutputTargetsAsync();
@@ -1576,8 +1506,7 @@ public sealed partial class MainWindow : Window
             {
                 var ctrlBtn = new Button
                 {
-                    Style = (Style)Application.Current.Resources["TfIconButtonStyle"],
-                    Padding = new Thickness(8),
+                    Style = (Style)Application.Current.Resources["TfCompactIconStyle"],
                     CornerRadius = new CornerRadius(999),
                     Content = new MorphIcon { Kind = IconKind.Playback, Active = isPlayingNow, ActionSubject = t.Name, Size = 13, Foreground = new SolidColorBrush(palette.Ink2) }
                 };
@@ -1596,7 +1525,7 @@ public sealed partial class MainWindow : Window
                 // 把当前这首接力过去：小号文字钮，石黄字、浅底，不再是整排大色块
                 var handoffBtn = new Button
                 {
-                    Padding = new Thickness(11, 5, 11, 5),
+                    Style = (Style)Application.Current.Resources["TfCompactButtonStyle"],
                     CornerRadius = new CornerRadius(999),
                     Background = new SolidColorBrush(WithAlpha(palette.Stone, 0.14)),
                     Foreground = new SolidColorBrush(palette.Stone),
@@ -1852,7 +1781,7 @@ public sealed partial class MainWindow : Window
         if (_queueReorderMode && !isCurrent && _services.PlaybackStore.ActiveOutputTarget.Kind == OutputTargetKind.LocalDesktop)
         {
             var store = _services.PlaybackStore;
-            var up = new Button { Content = new MorphIcon { Kind = IconKind.MoveUp, Size = 11 }, IsEnabled = store.CanMoveUpcoming(index, index - 1), Padding = new Thickness(6, 2, 6, 2), Background = new SolidColorBrush(Colors.Transparent), BorderThickness = new Thickness(0) };
+            var up = new Button { Content = new MorphIcon { Kind = IconKind.MoveUp, Size = 11 }, IsEnabled = store.CanMoveUpcoming(index, index - 1), Style = (Style)Application.Current.Resources["TfCompactIconStyle"] };
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(up, $"上移《{track.Title}》");
             ToolTipService.SetToolTip(up, "上移");
             up.Click += (_, _) =>
@@ -1860,7 +1789,7 @@ public sealed partial class MainWindow : Window
                 store.MoveUpcoming(index, index - 1);
                 RenderQueueDrawer();
             };
-            var down = new Button { Content = new MorphIcon { Kind = IconKind.MoveDown, Size = 11 }, IsEnabled = store.CanMoveUpcoming(index, index + 1), Padding = new Thickness(6, 2, 6, 2), Background = new SolidColorBrush(Colors.Transparent), BorderThickness = new Thickness(0) };
+            var down = new Button { Content = new MorphIcon { Kind = IconKind.MoveDown, Size = 11 }, IsEnabled = store.CanMoveUpcoming(index, index + 1), Style = (Style)Application.Current.Resources["TfCompactIconStyle"] };
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(down, $"下移《{track.Title}》");
             ToolTipService.SetToolTip(down, "下移");
             down.Click += (_, _) =>
@@ -1874,10 +1803,7 @@ public sealed partial class MainWindow : Window
 
         var rm = new Button
         {
-            Background = new SolidColorBrush(Colors.Transparent),
-            BorderThickness = new Thickness(0),
-            Padding = new Thickness(6, 4, 6, 4),
-            CornerRadius = new CornerRadius(7),
+            Style = (Style)Application.Current.Resources["TfCompactIconStyle"],
             Content = new MorphIcon { Kind = IconKind.Close, Size = 11, Foreground = new SolidColorBrush(palette.Ink3) }
         };
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(rm, $"从队列移出《{track.Title}》");
@@ -1954,6 +1880,11 @@ public sealed partial class MainWindow : Window
     private void OnFocusSearchAccelerator(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
     {
         if (NativeUpdateGate.Visibility == Visibility.Visible || LoginGateHost.Visibility == Visibility.Visible || _services.Mv.Show is not null) return;
+        if (!_stageOpen && ContentFrame.Content is ConsoleHubPage hub && hub.FocusSettingsSearch())
+        {
+            args.Handled = true;
+            return;
+        }
         if (_isSidebarCollapsed) OnToggleSidebarClick(sender, new RoutedEventArgs());
         DispatcherQueue.TryEnqueue(() =>
         {
@@ -1964,7 +1895,7 @@ public sealed partial class MainWindow : Window
 
     private void OnToggleImmersiveAccelerator(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
     {
-        if (ImmersiveOverlayHost.Visibility == Visibility.Visible) CloseImmersiveOverlay();
+        if (_stageOpen) CloseImmersiveOverlay();
         else OpenImmersiveOverlay();
         args.Handled = true;
     }
@@ -2085,7 +2016,7 @@ public sealed partial class MainWindow : Window
             _services.Mv.Close();
             args.Handled = true;
         }
-        else if (ImmersiveOverlayHost.Visibility == Visibility.Visible)
+        else if (_stageOpen)
         {
             CloseImmersiveOverlay();
             args.Handled = true;

@@ -71,10 +71,14 @@ func (x *index) group() {
 		for _, i := range ids {
 			t := x.rows[i]
 			// Show the credit as written, from a song this artist sings alone.
-			if as := names.Artists(t.Artist); len(as) == 1 && (a.Name == "" || t.Cover != "" && a.Cover == "") {
+			if a.Name != "" && t.Cover == "" {
+				continue
+			}
+			if as := names.Artists(t.Artist); len(as) == 1 {
 				a.Name, key = t.Artist, as[0]
 				if t.Cover != "" {
 					a.Cover = t.Cover
+					break
 				}
 			}
 		}
@@ -141,26 +145,32 @@ func (l *Library) PublishFavorite(version int64) {
 	defer l.loadMu.Unlock()
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.publishVersions(version, 1)
+}
+
+func (l *Library) publishVersions(version int64, count int) {
 	if version <= l.idx.version {
 		return
 	}
-	if l.favoriteDone == nil {
-		l.favoriteDone = map[int64]bool{}
+	if l.publishedChanges == nil {
+		l.publishedChanges = map[int64]bool{}
 	}
-	l.favoriteDone[version] = true
-	l.reachFavorites()
+	for i := range count {
+		l.publishedChanges[version-int64(i)] = true
+	}
+	l.advanceVersion()
 }
 
-// reachFavorites moves the index's version over the favourites saved right after it.
+// Advance through published favourite and audio changes, never over an unpublished scan.
 // l.mu is held.
-func (l *Library) reachFavorites() {
+func (l *Library) advanceVersion() {
 	v := l.idx.version
-	for l.favoriteDone[v+1] {
+	for l.publishedChanges[v+1] {
 		v++
 	}
-	for k := range l.favoriteDone {
+	for k := range l.publishedChanges {
 		if k <= v {
-			delete(l.favoriteDone, k)
+			delete(l.publishedChanges, k)
 		}
 	}
 	if v != l.idx.version {
@@ -308,9 +318,8 @@ func (l *Library) SetFavorite(ctx context.Context, id int64, on bool) (store.Tra
 	}
 	t.Favorite = on
 	l.mu.Lock()
-	x := *l.idx
-	if i, ok := x.byID[id]; ok {
-		x.rows = slices.Clone(x.rows)
+	if i, ok := l.idx.byID[id]; ok {
+		x := l.copyForMarks()
 		x.rows[i].Favorite = on
 		if o, read := x.stored[i]; read {
 			x.stored = maps.Clone(x.stored)
@@ -327,7 +336,7 @@ func (l *Library) SetFavorite(ctx context.Context, id int64, on bool) (store.Tra
 			}
 			x.twins[x.rows[i].ID] = ts
 		}
-		l.idx = &x
+		l.idx = x
 	}
 	l.mu.Unlock()
 	for _, w := range written {
@@ -481,39 +490,48 @@ func (l *Library) ArtistTracks(name string, limit int) []store.TrackRow {
 }
 
 // RandomIDs draws music from the first source with eligible songs.
-func (l *Library) RandomIDs(n int) []int64 {
-	x := l.index()
-	out := []int64{}
-	for _, i := range x.ordinary(l.randomMusic(x)) {
-		out = append(out, x.rows[i].ID)
-	}
-	rand.Shuffle(len(out), func(i, j int) { out[i], out[j] = out[j], out[i] })
-	return out[:min(n, len(out))]
-}
+func (l *Library) RandomIDs(n int) []int64 { return l.DrawIDs(n, false, nil) }
 
-// RandomFavoriteIDs draws songs of the favourites to come after one that ended, or of the whole
-// library when nothing is a favourite.
-func (l *Library) RandomFavoriteIDs(n int) []int64 {
-	x := l.index()
-	blocked := l.randomBlocked(x)
+func (l *Library) RandomFavoriteIDs(n int) []int64 { return l.DrawIDs(n, true, nil) }
+
+// DrawIDs applies output constraints before choosing a source or preferring
+// ordinary tracks. A local player passes nil and sees the full library.
+func (l *Library) DrawIDs(n int, favorites bool, check func(store.TrackRow) error) []int64 {
+	view := l.Snapshot()
+	x := view.x
+	var accept func(int) bool
+	if check != nil {
+		accept = func(i int) bool { return view.PushError(x.rows[i].ID, check) == nil }
+	}
 	var out []int64
-	for i, t := range x.rows {
-		if t.Favorite && !blocked[i] {
-			out = append(out, t.ID)
+	if favorites {
+		blocked := l.randomBlocked(x)
+		for i, t := range x.rows {
+			if t.Favorite && !blocked[i] && (accept == nil || accept(i)) {
+				out = append(out, t.ID)
+			}
 		}
 	}
 	if len(out) == 0 {
-		return l.RandomIDs(n)
+		for _, i := range x.ordinary(l.randomMusic(x, accept)) {
+			out = append(out, x.rows[i].ID)
+		}
 	}
 	rand.Shuffle(len(out), func(i, j int) { out[i], out[j] = out[j], out[i] })
 	return out[:min(n, len(out))]
 }
 
-// ArtistIDs are the songs of an artist that are worth playing one after another.
-func (l *Library) ArtistIDs(name string) []int64 {
-	x := l.index()
-	out := []int64{}
-	for _, i := range x.ordinary(x.artist(name)) {
+func (l *Library) ArtistIDs(name string) []int64 { return l.ArtistForOutput(name, nil) }
+
+func (l *Library) ArtistForOutput(name string, check func(store.TrackRow) error) []int64 {
+	view := l.Snapshot()
+	x := view.x
+	rows := x.artist(name)
+	if check != nil {
+		rows = slices.DeleteFunc(slices.Clone(rows), func(i int) bool { return view.PushError(x.rows[i].ID, check) != nil })
+	}
+	out := make([]int64, 0, len(rows))
+	for _, i := range x.ordinary(rows) {
 		out = append(out, x.rows[i].ID)
 	}
 	return out

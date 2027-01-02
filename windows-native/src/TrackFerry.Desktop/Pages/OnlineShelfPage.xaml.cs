@@ -92,7 +92,7 @@ public sealed partial class OnlineShelfPage : Page
         if (d is null || _shelf is null) return;
         if (!string.IsNullOrWhiteSpace(d.Name)) NameText.Text = d.Name;
         KindText.Text = KindLabel(string.IsNullOrWhiteSpace(d.From) ? _shelf.Artist : d.From);
-        if (!string.IsNullOrWhiteSpace(d.CoverUri)) CoverImage.Source = BrandAssets.CoverFor(d.CoverUri, d.Name);
+        if (!string.IsNullOrWhiteSpace(d.CoverUri) && d.CoverUri != _shelf.CoverUri) CoverImage.Source = BrandAssets.CoverFor(d.CoverUri, d.Name);
 
         var parts = new List<string> { $"共 {d.Total:N0} 首", $"曲库有 {d.Library:N0}" };
         if (d.Online - d.ByName > 0) parts.Add($"平台有 {d.Online - d.ByName:N0}");
@@ -122,7 +122,7 @@ public sealed partial class OnlineShelfPage : Page
         DeadBar.IsOpen = dead > 0;
         FilterBox.Visibility = d.Total > 30 ? Visibility.Visible : Visibility.Collapsed;
 
-        EntriesTable.BindTracks(PlayableTracks());
+        EntriesTable.BindTracks(PlayableTracks(), albumTrackNumbers: _shelf.Kind == "album");
         RenderMissing();
     }
 
@@ -266,7 +266,7 @@ public sealed partial class OnlineShelfPage : Page
     private async void OnPlayAllClick(object sender, RoutedEventArgs e)
     {
         var tracks = PlayableTracks();
-        if (tracks.Count > 0) await _services.PlaybackStore.PlayQueueAsync(tracks, 0);
+        if (tracks.Count > 0) await _services.PlaybackStore.PlayQueueAsync(tracks);
     }
 
     private async void OnPushClick(object sender, RoutedEventArgs e)
@@ -281,7 +281,7 @@ public sealed partial class OnlineShelfPage : Page
             item.Click += async (_, _) =>
             {
                 if (tracks.Count == 0) return;
-                var ok = await _services.PlaybackStore.PushQueueToTargetAsync(t, tracks, 0, NameText.Text);
+                var ok = await _services.PlaybackStore.PushQueueToTargetAsync(t, tracks, -1, NameText.Text);
                 _services.MainWindow?.ShowToast(ok ? $"已将《{NameText.Text}》（{tracks.Count} 首）推送至 {t.Name}" : $"推送至 {t.Name} 失败");
             };
             flyout.Items.Add(item);

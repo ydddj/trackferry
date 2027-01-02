@@ -36,11 +36,13 @@ public sealed partial class LibraryPage
     private bool _suppressFolderRuleEvents;
     private int _folderPlayRequest;
     private CancellationTokenSource? _folderLoad;
+    private CancellationTokenSource? _folderPlay;
 
     private void CancelFolderRequests(bool keepVideoReturn = false)
     {
         if (!keepVideoReturn) _folderVideoReturn = null;
         _folderPlayRequest++;
+        _folderPlay?.Cancel();
         _folderLoad?.Cancel();
         _folderLoad = null;
         _folderDetail = null;
@@ -424,7 +426,7 @@ public sealed partial class LibraryPage
                     },
                     Padding = new Thickness(0),
                     Width = 22,
-                    Height = 24,
+                    Height = 24, MinHeight = 0,
                     Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
                     BorderThickness = new Thickness(0),
                 };
@@ -492,7 +494,7 @@ public sealed partial class LibraryPage
                 Content = contentRow,
                 HorizontalAlignment = HorizontalAlignment.Stretch,
                 HorizontalContentAlignment = HorizontalAlignment.Stretch,
-                Padding = new Thickness(4, 3, 4, 3),
+                MinHeight = 0, Padding = new Thickness(4, 3, 4, 3),
                 Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
                 BorderThickness = new Thickness(0),
             };
@@ -605,7 +607,6 @@ public sealed partial class LibraryPage
                 Content = crumb.Name,
                 IsEnabled = !isLast,
                 Padding = new Thickness(9, 4, 9, 4),
-                CornerRadius = new CornerRadius(14),
                 Background = new SolidColorBrush(isLast ? p.GlassFill : Microsoft.UI.Colors.Transparent),
                 BorderThickness = new Thickness(0),
                 Foreground = new SolidColorBrush(isLast ? p.Ink : p.Ink2),
@@ -789,7 +790,9 @@ public sealed partial class LibraryPage
         var width = FoldersView.ActualWidth - (sideBySide ? 312 : 0);
         FolderHeroArtHost.Visibility = width < 400 ? Visibility.Collapsed : Visibility.Visible;
         FolderHeroGrid.ColumnSpacing = width < 400 ? 0 : 20;
-        FolderTrackTools.Orientation = width < 460 ? Orientation.Vertical : Orientation.Horizontal;
+        Grid.SetColumn(FolderTrackSort, width < 400 ? 0 : 1);
+        Grid.SetRow(FolderTrackSort, width < 400 ? 1 : 0);
+        FolderTrackSort.Margin = new Thickness(0, width < 400 ? 8 : 0, 0, 0);
     }
 
     private void CloseCompactTree()
@@ -948,8 +951,8 @@ public sealed partial class LibraryPage
 
     private void UpdateFolderSortButtonStyles(FolderDetailPayload detail)
     {
-        var primary = (Style)Application.Current.Resources["TfPrimaryButtonStyle"];
-        var secondary = (Style)Application.Current.Resources["TfSecondaryButtonStyle"];
+        var primary = (Style)Application.Current.Resources["TfCompactPrimaryStyle"];
+        var secondary = (Style)Application.Current.Resources["TfCompactButtonStyle"];
         FolderChildSortNameBtn.Style = _folderChildSort == "name" ? primary : secondary;
         FolderChildSortAddedBtn.Style = _folderChildSort == "added" ? primary : secondary;
         FolderChildSortTracksBtn.Style = _folderChildSort == "tracks" ? primary : secondary;
@@ -1042,9 +1045,9 @@ public sealed partial class LibraryPage
     {
         if (_folderPreview || _folderDetail is not { } detail || _folderClient != _services.LiveApiClient ||
             args.ClickedItem is not TrackItem track || FolderTracksList.SelectionMode != ListViewSelectionMode.None) return;
-        if (detail.Tracks.Count > ListRules.MaxQueue)
+        if (Math.Max(detail.Folder.DirectTracks, detail.Tracks.Count) > ListRules.MaxQueue)
         {
-            _services.MainWindow?.ShowToast("一次最多播放 20,000 首，请选择较小的歌单");
+            await PlayFolderTracksAsync(detail.Folder.Id, recursive: false, selected: track.Id);
             return;
         }
         var index = -1;
@@ -1054,8 +1057,9 @@ public sealed partial class LibraryPage
             index = i;
             break;
         }
-        if (index < 0) return;
+        if (index < 0) { _services.MainWindow?.ShowToast("曲目已移走，请刷新文件夹"); return; }
         _folderPlayRequest++;
+        _folderPlay?.Cancel();
         try
         {
             await _services.PlaybackStore.PlayQueueAsync(detail.Tracks, index,
@@ -1067,16 +1071,33 @@ public sealed partial class LibraryPage
         }
     }
 
-    private async Task PlayFolderTracksAsync(string folderId, bool recursive, FolderResumeInfo? resume = null, bool restart = false)
+    private async Task PlayFolderTracksAsync(string folderId, bool recursive, FolderResumeInfo? resume = null, bool restart = false,
+        string? selected = null)
     {
         if (_services.ActiveRepository is not CoreMusicRepository core) return;
         var request = ++_folderPlayRequest;
         var client = _services.LiveApiClient;
         var target = _services.PlaybackStore.ActiveOutputTarget;
         var sort = folderId == _activeFolderId ? _folderTrackSort : "";
+        var folder = _folderDetail is { } detail && detail.Folder.Id == folderId ? detail.Folder
+            : _folderDetail?.Children.FirstOrDefault(node => node.Id == folderId) ?? _treeIndex?.Find(folderId);
+        _folderPlay?.Cancel();
+        using var operation = new CancellationTokenSource();
+        _folderPlay = operation;
         try
         {
-            var queue = await core.GetFolderDetailAsync(folderId, sort: sort, recursive: recursive);
+            if (selected != null || (recursive ? folder?.TotalTracks : folder?.DirectTracks) > ListRules.MaxQueue)
+            {
+                await _services.PlaybackStore.PlayLargeFolderAsync(core, folderId, recursive, sort, selected, resume, restart, operation.Token);
+                return;
+            }
+            FolderDetailPayload? queue;
+            try { queue = await core.GetFolderDetailAsync(folderId, sort: sort, recursive: recursive, ct: operation.Token); }
+            catch (FolderQueueLimitException)
+            {
+                await _services.PlaybackStore.PlayLargeFolderAsync(core, folderId, recursive, sort, selected, resume, restart, operation.Token);
+                return;
+            }
             if (request != _folderPlayRequest || !ReferenceEquals(core, _services.ActiveRepository) ||
                 client != _services.LiveApiClient || target.Id != _services.PlaybackStore.ActiveOutputTarget.Id ||
                 target.Kind != _services.PlaybackStore.ActiveOutputTarget.Kind) return;
@@ -1087,7 +1108,7 @@ public sealed partial class LibraryPage
             }
             if (queue.Tracks.Count > ListRules.MaxQueue)
             {
-                _services.MainWindow?.ShowToast("一次最多播放 20,000 首，请选择子目录或较小的歌单");
+                await _services.PlaybackStore.PlayLargeFolderAsync(core, folderId, recursive, sort, selected, resume, restart, operation.Token);
                 return;
             }
             if (!restart && resume == null && queue.Listening.Remember && queue.Resume?.Recursive == recursive)
@@ -1098,12 +1119,13 @@ public sealed partial class LibraryPage
                 _services.MainWindow?.ShowToast("曲目已移走，请刷新文件夹");
                 return;
             }
-            await _services.PlaybackStore.PlayQueueAsync(queue.Tracks, index,
+            await _services.PlaybackStore.PlayQueueAsync(queue.Tracks, resume == null ? -1 : index,
                 sourcePlaylistId: string.IsNullOrEmpty(queue.PlaybackId) ? queue.ListId : queue.PlaybackId,
                 startPosition: resume == null ? null : TimeSpan.FromMilliseconds(resume.PositionMs),
                 ordered: restart || queue.Listening.Ordered);
         }
-        catch (InvalidOperationException e)
+        catch (OperationCanceledException) { }
+        catch (Exception e) when (e is InvalidOperationException or InvalidDataException or FolderQueueLimitException)
         {
             if (request == _folderPlayRequest) _services.MainWindow?.ShowToast(e.Message);
         }
@@ -1115,6 +1137,7 @@ public sealed partial class LibraryPage
         {
             if (request == _folderPlayRequest) _services.MainWindow?.ShowToast("文件夹播放失败，请重试");
         }
+        finally { if (ReferenceEquals(_folderPlay, operation)) _folderPlay = null; }
     }
 
     private void OnFolderTreeFilterChanged(object sender, TextChangedEventArgs e)

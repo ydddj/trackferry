@@ -223,6 +223,11 @@ public sealed partial class HttpTrackFerryApiClient : ITrackFerryApiClient
                 if (!resp.IsSuccessStatusCode)
                 {
                     if (resp.StatusCode == HttpStatusCode.Forbidden) CheckMode(resp, await resp.Content.ReadAsStringAsync(idle?.Token ?? ct).ConfigureAwait(!folder));
+                    if (folder && resp.StatusCode == HttpStatusCode.BadRequest)
+                    {
+                        var message = await resp.Content.ReadAsStringAsync(idle?.Token ?? ct).ConfigureAwait(false);
+                        if (message.Contains("large_queue", StringComparison.Ordinal)) throw new FolderQueueLimitException();
+                    }
                     if (folder)
                         resp.EnsureSuccessStatusCode();
                     return null;
@@ -240,6 +245,19 @@ public sealed partial class HttpTrackFerryApiClient : ITrackFerryApiClient
         catch
         {
             return null;
+        }
+    }
+
+    public event Action<Diagnosis>? Failure;
+
+    public async Task<Diagnosis> RecheckAsync(Diagnosis d, CancellationToken ct = default)
+    {
+        var (ok, doc, error) = await SendJsonWithBodyAsync(HttpMethod.Post, $"/api/devices/{Uri.EscapeDataString(d.DeviceId)}/takeover-test",
+            new { source = "check", run_id = d.RunId, action = d.Action }, ct, TimeSpan.FromMinutes(2));
+        using (doc)
+        {
+            if (!ok || doc == null) throw new InvalidOperationException(error);
+            return Diagnosis.Read(doc.RootElement) with { DeviceId = d.DeviceId, RunId = d.RunId };
         }
     }
 
@@ -300,6 +318,7 @@ public sealed partial class HttpTrackFerryApiClient : ITrackFerryApiClient
                             PlaybackSourcesChanged?.Invoke(this, EventArgs.Empty);
                         return (true, doc, string.Empty);
                     }
+                    if (Diagnosis.From(doc?.RootElement) is { } failure) Failure?.Invoke(failure);
                     onError?.Invoke(resp.StatusCode, doc is null ? null : GetString(doc.RootElement, "error"));
                     var serverMsg = doc is not null ? (GetString(doc.RootElement, "message") ?? GetString(doc.RootElement, "error")) : null;
                     doc?.Dispose();
@@ -568,8 +587,11 @@ public sealed partial class HttpTrackFerryApiClient : ITrackFerryApiClient
     public Task<ApiActionResult> UpdateSpeakerCoverAudioIdAsync(string deviceId, string coverAudioId, CancellationToken ct = default)
         => SendJsonAsync(HttpMethod.Patch, $"/api/devices/{Uri.EscapeDataString(deviceId)}", new { cover_audio_id = coverAudioId.Trim() }, "带屏默认封面已保存。", ct);
 
-    public Task<ApiActionResult> TestSpeakerTakeoverAsync(string deviceId, CancellationToken ct = default)
-        => SendJsonAsync(HttpMethod.Post, $"/api/devices/{Uri.EscapeDataString(deviceId)}/takeover-test", new { source = "tone" }, "已发起接管测试。", ct);
+    public async Task<ApiActionResult> TestSpeakerTakeoverAsync(string deviceId, CancellationToken ct = default)
+    {
+        var (ok, doc, err) = await SendJsonWithBodyAsync(HttpMethod.Post, $"/api/devices/{Uri.EscapeDataString(deviceId)}/takeover-test", new { source = "tone" }, ct);
+        using (doc) return new ApiActionResult(ok, ok ? "已发起接管测试。" : err) { RunId = doc == null ? 0 : GetLong(doc.RootElement, "id") };
+    }
 
     public async Task<StereoPairsOverview> GetStereoPairsAsync(CancellationToken ct = default)
     {
@@ -737,7 +759,7 @@ public sealed partial class HttpTrackFerryApiClient : ITrackFerryApiClient
             DeviceName: GetString(item, "device_name") ?? "",
             Outcome: GetString(item, "outcome") ?? "running",
             Detail: GetString(item, "detail") ?? "",
-            Steps: steps);
+            Steps: steps, Diagnosis: Diagnosis.From(item), Kind: GetString(item, "kind") ?? "");
     }
 
     public Task<ApiActionResult> SendSpeakerControlAsync(string deviceId, string action, int? volume = null, CancellationToken ct = default, long? positionMs = null)
@@ -1447,8 +1469,12 @@ public sealed partial class HttpTrackFerryApiClient : ITrackFerryApiClient
                         var tracks = ParseRemoteQueueItems(r, "tracks", "items", "queue");
                         queue.AddRange(tracks);
                         mode = GetString(r, "mode");
-                        handoffQueue = tracks;
-                        handoffIndex = GetInt(r, "index", -1);
+                        // relay=1 的单行只标识正在播放的歌，index 也是这一行的相对位置。
+                        if (whole)
+                        {
+                            handoffQueue = tracks;
+                            handoffIndex = GetInt(r, "index", -1);
+                        }
                         var hIdx = GetInt(r, "index", 0);
                         if (hIdx >= 0 && hIdx < tracks.Count)
                         {
@@ -1494,6 +1520,7 @@ public sealed partial class HttpTrackFerryApiClient : ITrackFerryApiClient
                         var wishPicks = ParseQueuePicks(r, "wishes");
                         var songPicks = ParseQueuePicks(r, "songs");
                         total = GetInt(r, "total", -1);
+                        if (!whole && total >= 0) total += wishRows.Count;
                         left = GetInt(r, "left", 0);
                         about = ListAboutModel.From(r);
                         // 和网页、手机一样按服务端分页往后读，读到想看的条数为止（每页 ListRules.Page 首）
@@ -1700,7 +1727,7 @@ public sealed partial class HttpTrackFerryApiClient : ITrackFerryApiClient
     private CommandFlowRecord RunFlow(JsonElement run)
     {
         var flow = PushedFlow(run);
-        if (GetString(run, "kind") == "push") return flow;
+        if (GetString(run, "kind") == "push" || GetString(run, "kind") == "test" && flow.Diagnosis != null) return flow;
         // 和网页一样用口令的编号，口令读没读到都是同一条
         return flow with { Id = GetLong(run, "command_id") is > 0 and var command ? command.ToString() : flow.Id, Auto = false, Cut = true };
     }
@@ -1810,7 +1837,7 @@ public sealed partial class HttpTrackFerryApiClient : ITrackFerryApiClient
             stages,
             MatchedOrigin: origin,
             Progress: ProgressOf(ts, seen, hasRoute ? rt : null, run, pushed: false, open: run is { } going && Running(going)),
-            AtMs: run is { } written ? WrittenAt(written) : settled ? long.MaxValue : 0);
+            AtMs: run is { } written ? WrittenAt(written) : settled ? long.MaxValue : 0) { Diagnosis = Diagnosis.From(run) };
     }
 
     private CommandFlowRecord PushedFlow(JsonElement run)
@@ -1847,7 +1874,7 @@ public sealed partial class HttpTrackFerryApiClient : ITrackFerryApiClient
             Progress: ProgressOf(0, started, null, run, pushed: true, open: Running(run)),
             Auto: auto,
             ListName: song is { } from ? GetString(from, "list") ?? "" : "",
-            AtMs: WrittenAt(run));
+            AtMs: WrittenAt(run)) { Diagnosis = Diagnosis.From(run) };
     }
 
     /// <summary>决定停在哪里。没写来源的在线歌不猜成曲库。</summary>
@@ -2091,7 +2118,7 @@ public sealed partial class HttpTrackFerryApiClient : ITrackFerryApiClient
         var liveId = GetLong(root, "id");
         if (commandId <= 0 && liveId <= 0) return;
         // 手动点播拿到接管编号后，和历史里的那条是同一条
-        var runId = GetString(root, "kind") == "push" && root.TryGetProperty("run", out var pushed) && pushed.ValueKind == JsonValueKind.Object ? GetLong(pushed, "id") : 0;
+        var runId = GetString(root, "kind") is "push" or "test" && root.TryGetProperty("run", out var pushed) && pushed.ValueKind == JsonValueKind.Object ? GetLong(pushed, "id") : 0;
         var idVal = commandId > 0 ? commandId.ToString() : runId > 0 ? $"run-{runId}" : $"live-{liveId}";
         var seen = GetLong(root, "seen_ms");
         var totalMs = 0;
@@ -2190,7 +2217,7 @@ public sealed partial class HttpTrackFerryApiClient : ITrackFerryApiClient
             Auto: GetBool(root, "auto"),
             ListName: list,
             Trial: trial);
-        rec = rec with { AtMs = GetLong(root, "updated_ms") };
+        rec = rec with { AtMs = GetLong(root, "updated_ms"), Diagnosis = Diagnosis.From(runEl) };
         if (trial && done)
             lock (_tries)
             {
@@ -2426,24 +2453,43 @@ public sealed partial class HttpTrackFerryApiClient : ITrackFerryApiClient
     }
 
     public Task<ApiActionResult> AcquireTrackToLibraryAsync(string title, string artist, string? onlineKey = null, CancellationToken ct = default)
-        => SendJsonAsync(
-            HttpMethod.Post,
-            "/api/acquire/tasks",
+        => SubmitAcquireAsync(
             new { songs = new[] { new { title, artist, key = onlineKey ?? "" } } },
-            $"已提交《{title}》转存到曲库。",
+            title,
             ct);
 
     public Task<ApiActionResult> AcquireTrackForPlaylistsAsync(TrackItem track, IReadOnlyList<string> playlistIds, CancellationToken ct = default)
-        => SendJsonAsync(
-            HttpMethod.Post,
-            "/api/acquire/tasks",
+        => SubmitAcquireAsync(
             new
             {
                 songs = new[] { new { key = track.Id, title = track.Title, artist = track.ArtistName, album = track.AlbumTitle } },
                 playlists = playlistIds
             },
-            $"已提交《{track.Title}》转存任务，入库后将自动写入所选歌单。",
+            track.Title,
             ct);
+
+    private async Task<ApiActionResult> SubmitAcquireAsync(object payload, string title, CancellationToken ct)
+    {
+        var (ok, doc, error) = await SendJsonWithBodyAsync(HttpMethod.Post, "/api/acquire/tasks", payload, ct);
+        using var response = doc;
+        if (!ok) return new(false, $"转存请求失败。{error}");
+        if (response?.RootElement is { ValueKind: JsonValueKind.Object } root && root.TryGetProperty("tasks", out var tasks) &&
+            tasks.ValueKind == JsonValueKind.Array && tasks.GetArrayLength() > 0 && tasks[0].ValueKind == JsonValueKind.Object)
+        {
+            var task = ParseAcquireTask(tasks[0]);
+            if (task.Outcome == AcquireOutcome.Existed) return new(true, $"《{title}》曲库里已经有了");
+            if (task.CanRetry || task.State.Equals("done", StringComparison.OrdinalIgnoreCase))
+            {
+                var message = task.Explanation(retryHere: false);
+                var (label, tone) = task.Status;
+                if (message.Length == 0) message = label;
+                else if (tone == AcquireTone.Error && !message.StartsWith(label, StringComparison.Ordinal))
+                    message = label + "。" + message;
+                return new(!task.CanRetry, $"《{title}》{message}");
+            }
+        }
+        return new(true, $"已提交《{title}》转存任务。");
+    }
 
     public async Task<(bool Ok, PlaylistItem? Created, string Message)> CreateServerPlaylistAsync(string name, string source = "local", CancellationToken ct = default)
     {
@@ -2459,27 +2505,25 @@ public sealed partial class HttpTrackFerryApiClient : ITrackFerryApiClient
         }
     }
 
-    public async Task<ApiActionResult> AddTracksToPlaylistAsync(string playlistId, IReadOnlyList<TrackItem> tracks, CancellationToken ct = default)
+    public Task<PlaylistWriteResult> AddTracksToPlaylistAsync(string playlistId, IReadOnlyList<TrackItem> tracks, CancellationToken ct = default)
+        => AddTracksToPlaylistsAsync([playlistId], tracks, ct);
+
+    public async Task<PlaylistWriteResult> AddTracksToPlaylistsAsync(IReadOnlyList<string> ids, IReadOnlyList<TrackItem> tracks, CancellationToken ct = default)
     {
-        if (tracks.Count is < 1 or > 2000) return new(false, "一次请选择 1 到 2,000 首歌曲");
-        var ids = new HashSet<long>();
+        if (tracks.Count is < 1 or > 2000) return PlaylistWriteResult.Unconfirmed(ids, "一次请选择 1 到 2,000 首歌曲");
         var songs = new List<object>();
-        foreach (var track in tracks)
+        foreach (var track in tracks.DistinctBy(t => t.Id))
         {
-            if (!long.TryParse(track.Id, out var id) || id <= 0 || track.IsMissing)
-                return new(false, "请只选择曲库歌曲");
-            if (ids.Add(id)) songs.Add(new { track_id = id });
+            if (!track.CanPlay || string.IsNullOrWhiteSpace(track.Id))
+                return PlaylistWriteResult.Unconfirmed(ids, "包含无法加入的歌曲");
+            if (long.TryParse(track.Id, out var number) && number > 0) songs.Add(new { track_id = number });
+            else songs.Add(new { key = track.Id, title = track.Title, artist = track.ArtistName, album = track.AlbumTitle });
         }
         var (ok, document, error) = await SendJsonWithBodyAsync(HttpMethod.Post, "/api/lists/playlist-writes/batch",
-            new { ids = new[] { playlistId }, songs }, ct, TimeSpan.FromSeconds(105));
+            new { ids, songs }, ct, TimeSpan.FromSeconds(105));
         using var response = document;
-        if (!ok) return new(false, error);
-        if (response == null || !response.RootElement.TryGetProperty("targets", out var targets) ||
-            targets.ValueKind != JsonValueKind.Array || targets.GetArrayLength() != 1 || GetString(targets[0], "id") != playlistId)
-            return new(false, "未收到全部写入结果，请刷新后核对");
-        var target = targets[0];
-        var success = GetString(target, "status") is "changed" or "unchanged" or "queued";
-        return new(success, GetString(target, "message") ?? (success ? "已更新歌单" : "请刷新后核对歌单"));
+        return ok ? PlaylistWriteResult.Read(response?.RootElement ?? default, ids, single: false)
+            : PlaylistWriteResult.Unconfirmed(ids, error);
     }
 
     /// <summary>服务器的转存配置好了没有；没配好时不显示转存入口。</summary>
@@ -2515,7 +2559,7 @@ public sealed partial class HttpTrackFerryApiClient : ITrackFerryApiClient
                 return new(false, $"已确认 {confirmed} 首，剩余 {pending.Count - confirmed} 首请核对队列后重试。{error}");
             foreach (var task in tasks.EnumerateArray())
             {
-                switch (GetString(task, "status"))
+                switch (GetString(task, "status") ?? GetString(task, "state"))
                 {
                     case "existed": existing++; break;
                     case "failed": failed++; break;
@@ -2523,46 +2567,46 @@ public sealed partial class HttpTrackFerryApiClient : ITrackFerryApiClient
             }
             confirmed += chunk.Length;
         }
-        return new(failed == 0, $"队列中 {confirmed - existing - failed} 首，曲库已有 {existing} 首，失败 {failed} 首");
+        return new(failed == 0, $"队列中 {confirmed - existing - failed} 首，曲库已有 {existing} 首" +
+            (failed > 0 ? $"，待处理 {failed} 首" : ""));
     }
 
-    public async Task<ApiActionResult> AddTrackToServerPlaylistsAsync(IReadOnlyList<string> playlistIds, TrackItem track, CancellationToken ct = default)
+    public async Task<PlaylistWriteResult> AddTrackToServerPlaylistsAsync(IReadOnlyList<string> playlistIds, TrackItem track, CancellationToken ct = default)
     {
         if (!HomeControlAllowed)
         {
             object reference = long.TryParse(track.Id, out var trackId) ? new { track_id = trackId } : new { key = track.Id };
-            var added = 0;
-            var pending = 0;
-            var failed = new List<string>();
+            var replies = new List<PlaylistWriteTarget>();
+            var token = _bearerToken;
             foreach (var id in playlistIds.Distinct())
             {
+                if (token != _bearerToken || HomeControlAllowed) return PlaylistWriteResult.Unconfirmed(playlistIds, "账号或播放模式已切换");
                 var (written, result, reason) = await SendJsonWithBodyAsync(HttpMethod.Post,
                     $"/api/library/playlists/{Uri.EscapeDataString(id)}/tracks", reference, ct);
                 using var reply = result;
-                if (!written || reply is null || !reply.RootElement.TryGetProperty("changed", out _))
-                    failed.Add(reason.Length > 0 ? reason : "未收到写入结果");
-                else if (GetBool(reply.RootElement, "queued")) pending++;
-                else if (GetBool(reply.RootElement, "changed")) added++;
+                if (!written || reply?.RootElement is not { ValueKind: JsonValueKind.Object } root)
+                    replies.Add(new(id, "failed", Message: reason.Length > 0 ? reason : "未收到有效的写入结果"));
+                else if (GetBool(root, "queued")) replies.Add(PlaylistWriteTarget.Single(id, "queued"));
+                else if (root.TryGetProperty("changed", out var changed) && changed.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                    replies.Add(PlaylistWriteTarget.Single(id, changed.GetBoolean() ? "changed" : "unchanged"));
+                else replies.Add(new(id, "unconfirmed", Message: "未收到有效的写入结果"));
             }
-            var summary = pending == 0 ? $"已加入 {added} 张歌单"
-                : added == 0 ? $"已提交转存，入库后自动加入 {pending} 张歌单"
-                : $"已加入 {added} 张歌单，另有 {pending} 张等待转存";
-            return failed.Count == 0 ? new(true, added + pending > 0 ? summary : "歌单中已有这首歌")
-                : new(false, $"{summary}，失败 {failed.Count} 张。{failed[0]}");
+            return new(replies);
         }
         object song = long.TryParse(track.Id, out var numId)
             ? new { track_id = numId }
             : new { key = track.Id, title = track.Title, artist = track.ArtistName, album = track.AlbumTitle };
         var (ok, document, error) = await SendJsonWithBodyAsync(HttpMethod.Post, "/api/lists/playlist-writes", new { ids = playlistIds, song }, ct);
         using var response = document;
-        if (!ok) return new(false, error);
-        var outcome = ClientPolicy.WriteOutcome(response?.RootElement ?? default, playlistIds);
-        if (outcome.Error.Length > 0)
-            return new(false, $"已加入 {outcome.Changed} 张，排队 {outcome.Queued} 张。{outcome.Error}");
-        if (outcome.Queued > 0)
-            return new(true, outcome.Changed == 0 ? $"已提交转存，入库后自动加入 {outcome.Queued} 张歌单"
-                : $"已加入 {outcome.Changed} 张，另有 {outcome.Queued} 张等待转存");
-        return new(true, outcome.Changed > 0 ? $"已将《{track.Title}》加入 {outcome.Changed} 张歌单" : "歌单中已有这首歌");
+        if (!ok) return PlaylistWriteResult.Unconfirmed(playlistIds, error);
+        var rootElement = response?.RootElement ?? default;
+        var results = PlaylistWriteResult.Read(rootElement, playlistIds, single: true);
+        if (rootElement.ValueKind != JsonValueKind.Object || !TfCoreNative.IsAvailable)
+            return PlaylistWriteResult.Unconfirmed(playlistIds, "未收到完整写入结果");
+        var outcome = ClientPolicy.WriteOutcome(rootElement, playlistIds);
+        // 逐张失败已包含在回执里。不能让不完整或核心未确认的回包伪装成全部成功。
+        return results.Ok && outcome.Error.Length > 0
+            ? PlaylistWriteResult.Unconfirmed(playlistIds, outcome.Error) : results;
     }
 
     public async Task<IReadOnlyList<ChartPlatformInfo>> GetChartPlatformsAsync(CancellationToken ct = default)
@@ -2715,7 +2759,7 @@ public sealed partial class HttpTrackFerryApiClient : ITrackFerryApiClient
                 "version" => $"换版本：{artist} {title}".Trim(),
                 "control" => $"播放控制：{ctrl}",
                 "no_verb" => "未识别到点歌动词（交回小爱）",
-                "not_music" => "非音乐对话（交回小爱）",
+                "not_music" => GetString(r, "word") is { Length: > 0 } word ? $"含有「{word}」，交给小爱" : "交给小爱",
                 _ => $"识别结果：{kind} / {why}"
             };
             var detail = $"动作词：{(string.IsNullOrEmpty(verb) ? "无" : verb)} · 类型：{kind} · 判定：{why}";
@@ -2751,6 +2795,11 @@ public sealed partial class HttpTrackFerryApiClient : ITrackFerryApiClient
                 exs.Add($"“{GetString(x, "say")}” → {GetString(x, "then")}");
             }
             list.Add(new VoiceCommandGuide("会放行给小爱原声的口令", "这些非音乐或忽略词会原样交回小爱，不打断正常智能家居对话。", exs));
+        }
+        if (r.TryGetProperty("not_music", out var presets) && presets.ValueKind == JsonValueKind.Array)
+        {
+            var words = GetStringArray(r, "not_music").Concat(GetStringArray(r, "custom_not_music")).ToArray();
+            list.Add(new VoiceCommandGuide("非音乐放行词", "点歌时含有这些词就交给小爱", words));
         }
         return list.Count > 0 ? list : GetVoiceCommandGuides();
     }
@@ -2808,7 +2857,7 @@ public sealed partial class HttpTrackFerryApiClient : ITrackFerryApiClient
                     devCount,
                     syncErr,
                     GetString(acc, "linked_at"),
-                    GetString(acc, "token_obtained_at"));
+                    GetString(acc, "token_obtained_at"), Diagnosis.From(acc));
             }
         }
 
@@ -2860,6 +2909,7 @@ public sealed partial class HttpTrackFerryApiClient : ITrackFerryApiClient
         }
 
         // 3. 曲库 & 线上源健康状态 & 音质 & 补全元数据
+        var scanDiagnoses = new List<Diagnosis>();
         var libSources = new List<LibrarySourceItem>();
         var libraryReported = false;
         var onlineSources = new List<OnlineSourceItem>();
@@ -2876,6 +2926,7 @@ public sealed partial class HttpTrackFerryApiClient : ITrackFerryApiClient
         var folderEmpty = false;
         string? folderEmptySince = null;
         var librarySkippedCount = 0;
+        var libraryReasons = new List<string>();
         MusicFolderState? musicFolders = null;
         var feiniuEnabled = false;
 
@@ -2910,12 +2961,35 @@ public sealed partial class HttpTrackFerryApiClient : ITrackFerryApiClient
                     }
                     if (lstat.TryGetProperty("last", out var lastObj) && lastObj.ValueKind == JsonValueKind.Object)
                     {
+                        if (Diagnosis.From(lastObj) is { } scan) scanDiagnoses.Add(scan);
+                        if (lastObj.TryGetProperty("parts", out var parts) && parts.ValueKind == JsonValueKind.Array)
+                            foreach (var part in parts.EnumerateArray())
+                                if (Diagnosis.From(part) is { } problem) scanDiagnoses.Add(problem);
                         librarySkippedCount = GetInt(lastObj, "skipped") + GetInt(lastObj, "damaged") + GetInt(lastObj, "unreadable");
+                        if (lastObj.TryGetProperty("skipped_by", out var skipped) && skipped.ValueKind == JsonValueKind.Object)
+                        {
+                            foreach (var reason in skipped.EnumerateObject())
+                            {
+                                var label = reason.Name switch
+                                {
+                                    "format" => "暂时无法识别音频格式",
+                                    "broken" => "来源缺少曲目信息",
+                                    "cue" or "dts" => "上次同步时未收录",
+                                    _ => reason.Name
+                                };
+                                if (reason.Value.ValueKind == JsonValueKind.Number && reason.Value.TryGetInt32(out var count) && count > 0)
+                                    libraryReasons.Add($"{label} · {count} 首");
+                            }
+                        }
                         if (lastObj.TryGetProperty("roots", out var rootsArr) && rootsArr.ValueKind == JsonValueKind.Array)
                         {
                             foreach (var rt in rootsArr.EnumerateArray())
                             {
-                                librarySkippedCount += GetInt(rt, "unreadable") + GetInt(rt, "damaged");
+                                var unlisted = GetInt(rt, "unreadable") + GetInt(rt, "damaged");
+                                librarySkippedCount += unlisted;
+                                var encrypted = GetInt(rt, "encrypted_wma");
+                                if (encrypted > 0) libraryReasons.Add($"{GetString(rt, "name")} · {encrypted} 个 WMA 文件已加密，无法播放");
+                                if (unlisted > encrypted) libraryReasons.Add($"{GetString(rt, "name")} 暂时读不到 · {unlisted - encrypted} 个");
                             }
                         }
                     }
@@ -2988,7 +3062,7 @@ public sealed partial class HttpTrackFerryApiClient : ITrackFerryApiClient
                             : !string.IsNullOrWhiteSpace(lastErr)
                                 ? $"异常：{lastErr}"
                                 : okCnt > 0 ? $"正常 · 成功 {okCnt} 次 · {lastMs}ms" : "已开启";
-                        onlineSources.Add(new OnlineSourceItem(id, name, enabled, idx++, false, status, okCnt, failCnt, lastMs, lastErr));
+                        onlineSources.Add(new OnlineSourceItem(id, name, enabled, idx++, false, status, okCnt, failCnt, lastMs, lastErr, Diagnosis.From(s)));
                     }
                 }
             }
@@ -3546,7 +3620,8 @@ public sealed partial class HttpTrackFerryApiClient : ITrackFerryApiClient
             UpdateInstallError: updateInstallError,
             FolderEmpty: folderEmpty,
             FolderEmptySince: folderEmptySince,
-            LibrarySkippedCount: librarySkippedCount,
+            LibrarySkippedCount: librarySkippedCount, ScanDiagnoses: scanDiagnoses,
+            LibrarySkipDetails: string.Join("\n", libraryReasons),
             WebhookAllResults: webhookAllResults,
             WebhookAvailableEvents: webhookAvailableEvents,
             PublicUrlFrom: publicUrlFrom,
@@ -3823,7 +3898,7 @@ public sealed partial class HttpTrackFerryApiClient : ITrackFerryApiClient
                 GetString(r, "why"),
                 st,
                 GetString(r, "detail"),
-                GetInt(r, "ms"));
+                GetInt(r, "ms"), Diagnosis.From(r));
         }
     }
 
@@ -3953,6 +4028,14 @@ public sealed partial class HttpTrackFerryApiClient : ITrackFerryApiClient
     public Task<ApiActionResult> TriggerAcquireScanAsync(CancellationToken ct = default)
         => SendJsonAsync(HttpMethod.Post, "/api/acquire/scan", new { }, "已通知曲库服务器扫描新转存的歌曲。", ct);
 
+    private static AcquireTaskItemModel ParseAcquireTask(JsonElement task) => new(
+        task.TryGetProperty("id", out var id) ? id.ToString() : Guid.NewGuid().ToString("N"),
+        GetString(task, "title") ?? "未知曲目", GetString(task, "artist") ?? "",
+        GetString(task, "status") ?? GetString(task, "state") ?? "queued",
+        GetString(task, "message") ?? GetString(task, "error"),
+        GetLong(task, "track_id"), GetString(task, "saved_path"),
+        GetStringArray(task, "want_favorites"), GetStringArray(task, "want_playlists"));
+
     public async Task<IReadOnlyList<AcquireTaskItemModel>> GetAcquireTasksAsync(CancellationToken ct = default)
     {
         try
@@ -3961,18 +4044,7 @@ public sealed partial class HttpTrackFerryApiClient : ITrackFerryApiClient
             using var doc = await GetJsonAsync("/api/acquire", ct);
             if (doc is null || !doc.RootElement.TryGetProperty("tasks", out var arr) || arr.ValueKind != JsonValueKind.Array)
                 return Array.Empty<AcquireTaskItemModel>();
-            var list = new List<AcquireTaskItemModel>();
-            foreach (var t in arr.EnumerateArray())
-            {
-                list.Add(new AcquireTaskItemModel(
-                    t.TryGetProperty("id", out var idEl) ? idEl.ToString() : Guid.NewGuid().ToString("N"),
-                    GetString(t, "title") ?? "未知曲目",
-                    GetString(t, "artist") ?? "",
-                    // 服务端字段是 status / message（老写法 state / error 读不到，失败原因永远是空的）
-                    GetString(t, "status") ?? GetString(t, "state") ?? "queued",
-                    GetString(t, "message") ?? GetString(t, "error")));
-            }
-            return list;
+            return arr.EnumerateArray().Where(t => t.ValueKind == JsonValueKind.Object).Select(ParseAcquireTask).ToArray();
         }
         catch { return Array.Empty<AcquireTaskItemModel>(); }
     }
@@ -3982,7 +4054,7 @@ public sealed partial class HttpTrackFerryApiClient : ITrackFerryApiClient
             HttpMethod.Post,
             "/api/acquire/tasks/retry",
             string.IsNullOrWhiteSpace(taskId) ? new { } : new { id = taskId },
-            string.IsNullOrWhiteSpace(taskId) ? "已重试全部失败转存任务。" : "已重试该转存任务。",
+            string.IsNullOrWhiteSpace(taskId) ? "已重试全部待处理的转存任务。" : "已重试该转存任务。",
             ct);
 
     public Task<ApiActionResult> ClearAcquireTasksAsync(CancellationToken ct = default)
@@ -3997,7 +4069,7 @@ public sealed partial class HttpTrackFerryApiClient : ITrackFerryApiClient
         => SendJsonAsync(HttpMethod.Put, "/api/cache", new { limit_mb = limitMb }, limitMb < 0 ? "缓存上限已设为不限。" : $"缓存上限已设为 {(limitMb >= 1024 ? $"{limitMb / 1024} GB" : $"{limitMb} MB")}。", ct);
 
     public Task<ApiActionResult> SaveCacheSongsAsync(bool on, CancellationToken ct = default)
-        => SendJsonAsync(HttpMethod.Put, "/api/cache", new { on }, on ? "已开启：音箱放满 20 秒的线上歌留一份。" : "已关闭：每次都从线上取。", ct);
+        => SendJsonAsync(HttpMethod.Put, "/api/cache", new { on }, on ? "已开启。线上歌听满约 20 秒后，服务器会存下整首。" : "已关闭：每次都从线上取。", ct);
 
     public Task<ApiActionResult> ClearStoragePartAsync(string kind, CancellationToken ct = default)
         => SendJsonAsync(HttpMethod.Delete, $"/api/storage/{Uri.EscapeDataString(kind)}", null, $"已清空「{kind}」缓存。", ct);

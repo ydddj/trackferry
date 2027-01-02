@@ -56,7 +56,7 @@ public interface IMusicRepository
     Task<NonMusicWordsState?> GetNonMusicWordsAsync(CancellationToken ct = default)
         => Task.FromResult<NonMusicWordsState?>(null);
 
-    Task<(bool Ok, NonMusicWordsState? State, string Error)> SaveNonMusicWordsAsync(IReadOnlyList<string> words, CancellationToken ct = default)
+    Task<(bool Ok, NonMusicWordsState? State, string Error)> SaveNonMusicWordsAsync(IReadOnlyList<string> words, IReadOnlyList<string>? off = null, CancellationToken ct = default)
         => Task.FromResult((false, (NonMusicWordsState?)null, "演示模式不支持保存"));
 
     Task<IntentExplainState?> ExplainIntentAsync(string text, CancellationToken ct = default)
@@ -77,12 +77,13 @@ public interface IMusicRepository
 
     Task<IReadOnlyList<OutputTarget>> GetOutputTargetsAsync(CancellationToken ct = default);
     Task PushTrackToRemoteTargetAsync(string targetId, TrackItem track, TimeSpan position, CancellationToken ct = default);
-    Task<bool> HandoffToRemoteAsync(OutputTargetKind targetKind, string targetId, IReadOnlyList<TrackItem> queue, int index, TimeSpan position, string? mode = null, string? listName = null, string? playlistId = null, CancellationToken ct = default)
+    Task<bool> HandoffToRemoteAsync(OutputTargetKind targetKind, string targetId, IReadOnlyList<TrackItem> queue, int index, TimeSpan position, string? mode = null, string? listName = null, string? playlistId = null, CancellationToken ct = default, Action<string>? notice = null)
         => PushTrackToRemoteTargetAsync(targetId, queue[Math.Clamp(index, 0, Math.Max(0, queue.Count - 1))], position, ct).ContinueWith(_ => true, ct);
 
     Task<byte[]?> FetchAuthenticatedBytesAsync(string url, CancellationToken ct = default)
         => Task.FromResult<byte[]?>(null);
 
+    // 空地址表示没有可用文件或线路。播放缓存仍能接手已准备好的下一首。
     Task<string> ResolveStreamUriAsync(TrackItem track, AudioQuality quality, CancellationToken ct = default);
 
     Task<IReadOnlyList<DownloadTaskItem>> GetDownloadTasksAsync(CancellationToken ct = default);

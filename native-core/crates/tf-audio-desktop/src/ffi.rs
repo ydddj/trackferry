@@ -9,7 +9,7 @@ use std::sync::Mutex;
 
 use serde::Serialize;
 
-use crate::decoder::SymphoniaDecoder;
+use crate::decoder::{PcmSource, SymphoniaDecoder};
 use crate::dsp::EqPreset;
 use crate::engine::DesktopAudioEngine;
 use crate::pcm_buffer::BufferedPcm;
@@ -21,7 +21,7 @@ pub struct TfAudioHandle {
     http: ureq::Agent,
 }
 
-pub struct TfAudioPreparedSource(Mutex<Option<BufferedPcm>>);
+pub struct TfAudioPreparedSource(Mutex<Option<Box<dyn PcmSource>>>);
 
 #[derive(Serialize)]
 struct AudioEnvelope<T: Serialize> {
@@ -341,7 +341,7 @@ pub struct TfAudioClockSnapshotC {
     pub bit_depth: u32,
     pub is_playing: u8,
     pub is_exclusive_active: u8,
-    pub reserved0: u8,
+    pub source_flags: u8,
     pub reserved1: u8,
     pub seek_generation: u64,
 }
@@ -398,9 +398,9 @@ fn map_audio_error(err: &crate::error::AudioError, exclusive_requested: bool) ->
                 TfNativeStatusC::UnsupportedFormat
             }
         }
-        crate::error::AudioError::Decode(_) | crate::error::AudioError::Io(_) => {
-            TfNativeStatusC::UnsupportedFormat
-        }
+        crate::error::AudioError::OriginalDecode
+        | crate::error::AudioError::Decode(_)
+        | crate::error::AudioError::Io(_) => TfNativeStatusC::UnsupportedFormat,
         crate::error::AudioError::OutputDevice(_) => {
             if exclusive_requested {
                 TfNativeStatusC::ExclusiveModeDenied
@@ -436,7 +436,11 @@ pub unsafe extern "C" fn tf_audio_desktop_load_uri(
         // HTTP 流与沙盒虚拟 URI 不可直接作为本地文件路径打开
         return TfNativeStatusC::UnsupportedFormat;
     }
-    let res = if gapless_preload != 0 {
+    let res = if gapless_preload == 2 {
+        let gain = replay_gain_db.is_finite().then_some(replay_gain_db as f32);
+        crate::extended::file(Path::new(&uri), true)
+            .and_then(|decoder| h.engine.stage(decoder, gain))
+    } else if gapless_preload != 0 {
         h.engine.preload_next_file(uri)
     } else {
         let rg = if replay_gain_db.is_finite() {
@@ -459,6 +463,53 @@ pub unsafe extern "C" fn tf_audio_desktop_prepare_http(
     bearer_utf8: *const c_char,
     cache_path_utf8: *const c_char,
 ) -> *mut TfAudioPreparedSource {
+    tf_audio_desktop_prepare_stream(
+        handle,
+        url_utf8,
+        bearer_utf8,
+        cache_path_utf8,
+        std::ptr::null_mut(),
+    )
+}
+
+#[no_mangle]
+pub extern "C" fn tf_audio_desktop_has_decoder() -> u8 {
+    crate::extended::available() as u8
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tf_audio_desktop_prepare_stream(
+    handle: *mut TfAudioHandle,
+    url_utf8: *const c_char,
+    bearer_utf8: *const c_char,
+    cache_path_utf8: *const c_char,
+    decode_error: *mut u8,
+) -> *mut TfAudioPreparedSource {
+    tf_audio_desktop_prepare_stream_ex(
+        handle,
+        url_utf8,
+        bearer_utf8,
+        cache_path_utf8,
+        decode_error,
+        std::ptr::null_mut(),
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tf_audio_desktop_prepare_stream_ex(
+    handle: *mut TfAudioHandle,
+    url_utf8: *const c_char,
+    bearer_utf8: *const c_char,
+    cache_path_utf8: *const c_char,
+    decode_error: *mut u8,
+    reason: *mut *mut c_char,
+) -> *mut TfAudioPreparedSource {
+    if let Some(text) = reason.as_mut() {
+        *text = std::ptr::null_mut();
+    }
+    if let Some(status) = decode_error.as_mut() {
+        *status = 0;
+    }
     let Some(handle) = handle.as_ref() else {
         return std::ptr::null_mut();
     };
@@ -477,14 +528,33 @@ pub unsafe extern "C" fn tf_audio_desktop_prepare_http(
         cache.as_deref().map(Path::new),
     ) {
         Ok((decoder, generation, seekable)) => {
-            match BufferedPcm::start(Box::new(decoder), seekable, generation) {
-                Ok(buffered) => {
-                    Box::into_raw(Box::new(TfAudioPreparedSource(Mutex::new(Some(buffered)))))
-                }
+            match BufferedPcm::start(decoder, seekable, generation) {
+                Ok(buffered) => Box::into_raw(Box::new(TfAudioPreparedSource(Mutex::new(Some(
+                    Box::new(buffered),
+                ))))),
                 Err(_) => std::ptr::null_mut(),
             }
         }
-        Err(_) => std::ptr::null_mut(),
+        Err(error) => {
+            use crate::error::AudioError;
+            if let (AudioError::Io(e), Some(text)) = (&error, reason.as_mut()) {
+                if let Some(message) = e
+                    .get_ref()
+                    .and_then(|cause| cause.downcast_ref::<crate::range_source::NoAudio>())
+                {
+                    *text = CString::new(message.0.as_str()).unwrap().into_raw();
+                }
+            }
+            if let Some(status) = decode_error.as_mut() {
+                *status = matches!(
+                    error,
+                    AudioError::OriginalDecode
+                        | AudioError::Decode(_)
+                        | AudioError::UnsupportedFormat(_)
+                ) as u8;
+            }
+            std::ptr::null_mut()
+        }
     }
 }
 
@@ -512,10 +582,14 @@ pub unsafe extern "C" fn tf_audio_desktop_load_prepared(
         return TfNativeStatusC::InvalidArgument;
     };
     let gain = replay_gain_db.is_finite().then_some(replay_gain_db as f32);
-    match handle
-        .engine
-        .load_prepared(Box::new(decoder), gain, gapless_preload != 0)
-    {
+    let loaded = if gapless_preload == 2 {
+        handle.engine.stage(decoder, gain)
+    } else {
+        handle
+            .engine
+            .load_prepared(decoder, gain, gapless_preload != 0)
+    };
+    match loaded {
         Ok(()) => TfNativeStatusC::Ok,
         Err(ref error) => map_audio_error(error, false),
     }
@@ -749,8 +823,8 @@ pub unsafe extern "C" fn tf_audio_desktop_read_clock_snapshot(
         } else {
             0
         },
-        reserved0: 0,
-        reserved1: 0,
+        source_flags: h.engine.source_flags(),
+        reserved1: h.engine.played_codec(),
         seek_generation: h.engine.read_seek_generation(),
     };
     TfNativeStatusC::Ok
@@ -779,4 +853,130 @@ pub unsafe extern "C" fn tf_audio_desktop_read_spectrum_snapshot(
         peak_right,
     };
     TfNativeStatusC::Ok
+}
+
+/// 只准备已收齐的本地文件。调用方检查队列版本后才能交给工作线程。
+#[no_mangle]
+pub unsafe extern "C" fn tf_audio_desktop_prepare_next(
+    path: *const c_char,
+) -> *mut TfAudioPreparedSource {
+    let Some(path) = cstr_to_option(path) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(decoder) = crate::extended::file(Path::new(&path), true) else {
+        return std::ptr::null_mut();
+    };
+    Box::into_raw(Box::new(TfAudioPreparedSource(Mutex::new(Some(decoder)))))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tf_audio_desktop_queue_next(
+    handle: *mut TfAudioHandle,
+    source: *mut TfAudioPreparedSource,
+    token: u64,
+) -> u8 {
+    let Some(h) = handle.as_ref() else {
+        return 0;
+    };
+    let Some(next) = source.as_ref().and_then(|s| s.0.lock().unwrap().take()) else {
+        return 0;
+    };
+    h.engine.queue_next(token, next) as u8
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tf_audio_desktop_transitioned(
+    handle: *mut TfAudioHandle,
+    token: u64,
+    cancel: u8,
+) -> u8 {
+    handle
+        .as_ref()
+        .is_some_and(|h| h.engine.transitioned(token, cancel != 0)) as u8
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tf_audio_desktop_set_replay_gain(
+    handle: *mut TfAudioHandle,
+    mode: u8,
+) -> TfNativeStatusC {
+    use crate::dsp::ReplayGainMode;
+    let Some(h) = handle.as_ref() else {
+        return TfNativeStatusC::NotInitialized;
+    };
+    let mode = match mode {
+        0 => ReplayGainMode::Off,
+        1 => ReplayGainMode::Track,
+        2 => ReplayGainMode::Album,
+        _ => return TfNativeStatusC::InvalidArgument,
+    };
+    if h.engine.set_replay_gain_mode(mode).is_ok() {
+        TfNativeStatusC::Ok
+    } else {
+        TfNativeStatusC::InternalError
+    }
+}
+
+#[test]
+fn staged_replacement_cannot_write_before_resume() {
+    let handle = TfAudioHandle {
+        engine: DesktopAudioEngine::start(true),
+        http: audio_http_agent(),
+    };
+    let mut handle = Box::new(handle);
+    let source = crate::decoder::SynthAudioSource::new("test", 44100, 90_000);
+    let mut prepared = TfAudioPreparedSource(Mutex::new(Some(Box::new(source))));
+    handle.engine.pause_sync().unwrap();
+    let status =
+        unsafe { tf_audio_desktop_load_prepared(&mut *handle, &mut prepared, f64::NAN, 2) };
+    assert!(matches!(status, TfNativeStatusC::Ok));
+    handle.engine.pause_sync().unwrap();
+    assert_eq!(handle.engine.read_clock().1, 90_000);
+    assert_eq!(handle.engine.read_frame_sequence(), 0);
+    handle.engine.seek_ms(60_000).unwrap();
+    handle.engine.resume_sync().unwrap();
+    for _ in 0..500 {
+        if handle.engine.read_frame_sequence() > 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(handle.engine.read_clock().0 >= 59_980);
+    assert!(handle.engine.read_frame_sequence() > 0);
+}
+
+#[test]
+fn resume_bookmark_is_not_an_output_write() {
+    let mut handle = TfAudioHandle {
+        engine: DesktopAudioEngine::start(true),
+        http: audio_http_agent(),
+    };
+    let mut prepared = TfAudioPreparedSource(Mutex::new(Some(Box::new(
+        crate::decoder::SynthAudioSource::new("test", 44100, 90_000),
+    ))));
+    unsafe {
+        tf_audio_desktop_load_prepared(&mut handle, &mut prepared, f64::NAN, 2);
+    }
+    handle.engine.seek_ms(37_000).unwrap();
+    handle.engine.pause_sync().unwrap();
+    let mut snapshot = std::mem::MaybeUninit::<TfAudioClockSnapshotC>::uninit();
+    let read = |handle: &mut TfAudioHandle,
+                snapshot: &mut std::mem::MaybeUninit<TfAudioClockSnapshotC>| unsafe {
+        tf_audio_desktop_read_clock_snapshot(handle, snapshot.as_mut_ptr());
+        snapshot.assume_init_read()
+    };
+    let before = read(&mut handle, &mut snapshot);
+    assert_eq!(before.position_seconds, 37.0);
+    assert_ne!(before.source_flags & crate::engine::AWAITING_OUTPUT, 0);
+    handle.engine.resume_sync().unwrap();
+    for _ in 0..500 {
+        if read(&mut handle, &mut snapshot).source_flags & crate::engine::AWAITING_OUTPUT == 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(
+        read(&mut handle, &mut snapshot).source_flags & crate::engine::AWAITING_OUTPUT,
+        0
+    );
 }

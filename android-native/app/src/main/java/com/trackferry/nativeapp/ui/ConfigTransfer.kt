@@ -1,5 +1,6 @@
 package com.trackferry.nativeapp.ui
 
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -82,7 +83,7 @@ internal fun ConfigTransfer(app: TrackFerryApp?, close: () -> Unit, changed: (St
             TfSwitch(checked, change, enabled = !busy)
         }
     }
-    UpdateDialog("配置备份与恢复", { if (!busy) close() }) {
+    UpdateDialog("备份与恢复", { if (!busy) close() }) {
         SegmentedRow(listOf("导出备份", "导入恢复"), if (export) "导出备份" else "导入恢复", !busy) {
             export = it == "导出备份"; error = null
         }
@@ -127,7 +128,7 @@ internal fun ConfigTransfer(app: TrackFerryApp?, close: () -> Unit, changed: (St
                     names(key).takeIf { it.isNotBlank() }?.let { Text("$label：$it", color = p.ink2, fontSize = T.caption) }
                 }
                 if (names("imported_alarms").isNotBlank()) Text("恢复的闹钟默认处于关闭状态，请在「音箱 → 音乐闹钟」核对后开启。", color = p.ink2)
-                if (preview) Row {
+                if (preview) FlowRow {
                     PwaButton(if (busy) "正在写入…" else "确认覆盖并恢复", enabled = !busy, onClick = {
                         val original = backup ?: return@PwaButton
                         busy = true; error = null

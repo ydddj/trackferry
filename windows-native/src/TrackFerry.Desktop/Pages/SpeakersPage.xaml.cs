@@ -79,6 +79,22 @@ public sealed partial class SpeakersPage : Page
     private string _selectedVoicePresetId = "xiaoai";
     private string _selectedSpeechKind = "xiaoai";
 
+    private bool _showStereo;
+
+    internal void OpenSection(string key)
+    {
+        _showStereo = key == "stereo";
+        if (key == "alarms" && _services.CanManageAnyAlarm) _activeTab = "alarms";
+        if (key.StartsWith("ai", StringComparison.Ordinal) && _services.CanSettings)
+        {
+            _activeTab = "ai";
+            _activeAiSection = key == "ai" ? "model" : key[3..];
+        }
+        if (!IsLoaded) return;
+        SwitchMainTab(_activeTab);
+        SwitchAiSection(_activeAiSection);
+    }
+
     public SpeakersPage()
     {
         InitializeComponent();
@@ -99,8 +115,12 @@ public sealed partial class SpeakersPage : Page
             _services.ThemeManager.ThemeChanged -= OnThemeChanged;
             _services.ThemeManager.ThemeChanged += OnThemeChanged;
             BuildAiPresetButtons();
+            TabAlarmsBtn.Visibility = _services.CanManageAnyAlarm ? Visibility.Visible : Visibility.Collapsed;
+            AlarmCalendarButton.Visibility = SyncXiaomiBtn.Visibility = _services.CanSettings ? Visibility.Visible : Visibility.Collapsed;
             if (!_services.CanSettings)
             {
+                SpeakerPageTitle.Text = "音乐闹钟";
+                SpeakerFeedbackText.Text = "为获授权的音箱设置闹钟";
                 TabSpeakersBtn.Visibility = Visibility.Collapsed;
                 TabAiBtn.Visibility = Visibility.Collapsed;
                 _activeTab = "alarms";
@@ -123,12 +143,17 @@ public sealed partial class SpeakersPage : Page
             SwitchMainTab(_activeTab);
             SwitchAiSection(_activeAiSection);
             BuildAiPresetButtons();
-            RenderSpeakers();
+            if (_services.CanSettings) RenderSpeakers();
         });
 
+    private IReadOnlyList<StereoTestRunModel> _runs = [];
     private async Task RefreshAllAsync()
     {
-        _speakers = await _wmaOptions.ReadAsync(_services);
+        var api = _services.ApiClient;
+        if (!_services.CanSettings && !_services.CanManageAnyAlarm) return;
+        var speakers = await _wmaOptions.ReadAsync(_services);
+        if (!IsLoaded || api != _services.ApiClient || !_services.CanUseHomeControl) return;
+        _speakers = speakers;
         var previousDevice = _alarmSpeakers.ElementAtOrDefault(AlarmDeviceCombo.SelectedIndex)?.DeviceId;
         _alarmSpeakers = _speakers.Where(s => s.InAccount && _services.CanManageSpeakerAlarm(s.DeviceId)).ToList();
         AlarmDeviceCombo.ItemsSource = _alarmSpeakers.Select(s => s.Name).ToList();
@@ -140,7 +165,10 @@ public sealed partial class SpeakersPage : Page
         TabSpeakersBtn.Content = _speakers.Any(s => s.InAccount) ? $"设备 {_speakers.Count(s => s.InAccount)}" : "设备";
         if (_services.CanSettings)
         {
-            var stereoOverview = await _services.ApiClient.GetStereoPairsAsync();
+            _runs = (await api.GetTakeoverRunsAsync()).Runs;
+            if (!IsLoaded || api != _services.ApiClient || !_services.CanSettings) return;
+            var stereoOverview = await api.GetStereoPairsAsync();
+            if (!IsLoaded || api != _services.ApiClient || !_services.CanSettings) return;
             _stereoPairs = stereoOverview.Pairs;
             _stereoStreamReady = stereoOverview.StreamReady;
             RenderSpeakers();
@@ -356,6 +384,18 @@ public sealed partial class SpeakersPage : Page
         }
 
         RenderStereoPairsSection(palette);
+        if (_showStereo && _activeTab == "speakers")
+        {
+            _showStereo = false;
+            if (StereoPairsSectionStack.Children.Count == 0)
+                StereoPairsSectionStack.Children.Add(VoiceParts.Text("立体声组合需要两台音箱。请先从小米同步。"));
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (!IsLoaded || _activeTab != "speakers") return;
+                SpeakersPanel.UpdateLayout();
+                StereoPairsSectionStack.StartBringIntoView(new BringIntoViewOptions { VerticalAlignmentRatio = 0 });
+            });
+        }
     }
 
     /// <summary>已不在账号中的音箱：只剩保留的设置和删除，不显示在线、接管和播放控制。</summary>
@@ -469,7 +509,26 @@ public sealed partial class SpeakersPage : Page
         aiBtn.Click += (_, _) => { SwitchMainTab("ai"); SwitchAiSection("devices"); };
         var testBtn = Segmented.Secondary("接管测试", palette);
         testBtn.IsEnabled = spk.TakeoverAllowed;
-        testBtn.Click += async (_, _) => SpeakerFeedbackText.Text = (await _services.ApiClient.TestSpeakerTakeoverAsync(spk.DeviceId)).Message;
+        testBtn.Click += async (_, _) =>
+        {
+            var api = _services.ApiClient;
+            testBtn.IsEnabled = false;
+            var result = await api.TestSpeakerTakeoverAsync(spk.DeviceId);
+            SpeakerFeedbackText.Text = result.Message;
+            while (result.RunId > 0 && IsLoaded && api == _services.ApiClient)
+            {
+                await Task.Delay(900);
+                var (runs, _) = await api.GetTakeoverRunsAsync();
+                if (!IsLoaded || api != _services.ApiClient) return;
+                var run = runs.FirstOrDefault(r => r.Id == result.RunId);
+                if (run?.Outcome == "running") continue;
+                _runs = runs;
+                if (run != null) SpeakerFeedbackText.Text = SourceNames.Outcome(run.Outcome, true);
+                RenderSpeakers();
+                break;
+            }
+            testBtn.IsEnabled = true;
+        };
         headerActions.Children.Add(aiBtn);
         headerActions.Children.Add(testBtn);
         if (spk.Deletable) headerActions.Children.Add(BuildDeleteSpeakerButton(spk, string.IsNullOrWhiteSpace(spk.Alias) ? spk.Name : $"{spk.Alias} ({spk.Name})", palette));
@@ -479,6 +538,9 @@ public sealed partial class SpeakersPage : Page
         header.Children.Add(titleStack);
         header.Children.Add(headerActions);
         stack.Children.Add(header);
+        foreach (var run in _runs.Where(r => r.DeviceId == spk.DeviceId && r.Kind == "test").Take(3))
+            if (run.Diagnosis is { } d)
+                stack.Children.Add(DiagnosisPanel.Link(d, $"接管测试 #{run.Id} · {SourceNames.Outcome(run.Outcome, true)}", () => _ = RefreshAllAsync()));
         if (spk.Deletable)
             stack.Children.Add(new TextBlock { Text = "小米说这个账号里没有音箱。已经解绑的可以删除；登录错了账号就先换回来，设置都还在。", FontSize = 12, Foreground = new SolidColorBrush(palette.Ink3), TextWrapping = TextWrapping.Wrap });
 
@@ -489,11 +551,11 @@ public sealed partial class SpeakersPage : Page
         modeRow.Children.Add(BuildModeButton(spk, "takeover", "接管", palette, spk.TakeoverAllowed));
         controlsRow.Children.Add(new Border { Background = Segmented.WellBrush(palette), CornerRadius = new CornerRadius(8), Padding = new Thickness(3), VerticalAlignment = VerticalAlignment.Center, Child = modeRow });
 
-        var hushCombo = new ComboBox { Width = 136 };
-        hushCombo.Items.Add(new ComboBoxItem { Content = "压制：普通", Tag = "normal" });
+        var hushCombo = new ComboBox { Width = 174 };
+        hushCombo.Items.Add(new ComboBoxItem { Content = "压住小爱的回答 · 普通", Tag = "normal" });
         if (spk.CanHush)
         {
-            hushCombo.Items.Add(new ComboBoxItem { Content = "压制：加强", Tag = "strong" });
+            hushCombo.Items.Add(new ComboBoxItem { Content = "压住小爱的回答 · 加强", Tag = "strong" });
         }
         hushCombo.Items.Add(new ComboBoxItem { Content = "等小爱说完", Tag = "wait" });
         SelectComboByTag(hushCombo, spk.HushMode);
@@ -567,8 +629,8 @@ public sealed partial class SpeakersPage : Page
         if (spk.UsesMusicApi)
         {
             var coverRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-            var coverBox = new TextBox { PlaceholderText = "带屏默认封面 audio_id（留空使用默认）", Text = spk.CoverAudioId ?? "", Width = 260 };
-            var saveCoverBtn = new Button { Content = "保存封面 ID", CornerRadius = new CornerRadius(8), Padding = new Thickness(10, 5, 10, 5) };
+            var coverBox = new TextBox { PlaceholderText = "带屏封面 ID（可留空）", Text = spk.CoverAudioId ?? "", Width = 260 };
+            var saveCoverBtn = new Button { Content = "保存封面 ID" };
             saveCoverBtn.Click += async (_, _) => SpeakerFeedbackText.Text = (await _services.ApiClient.UpdateSpeakerCoverAudioIdAsync(spk.DeviceId, coverBox.Text)).Message;
             coverRow.Children.Add(coverBox);
             coverRow.Children.Add(saveCoverBtn);
@@ -657,14 +719,14 @@ public sealed partial class SpeakersPage : Page
 
     private async Task RenderAlarmsAsync()
     {
-        if (!IsLoaded || !_services.CanUseHomeControl) return;
+        if (!IsLoaded || !_services.CanManageAnyAlarm) return;
         var api = _services.ApiClient;
         int request = ++_alarmRead;
         var ct = _alarmLife?.Token ?? CancellationToken.None;
         var alarms = api is TrackFerry.CoreBridge.Data.HttpTrackFerryApiClient client
             ? await client.ReadAlarmsAsync(ct) : await api.GetAlarmsAsync(ct);
         if (!IsLoaded || ct.IsCancellationRequested || request != _alarmRead || api != _services.ApiClient ||
-            !_services.CanUseHomeControl) return;
+            !_services.CanManageAnyAlarm) return;
         AlarmRefreshHint.Visibility = alarms == null ? Visibility.Visible : Visibility.Collapsed;
         if (alarms == null)
         {
@@ -673,6 +735,7 @@ public sealed partial class SpeakersPage : Page
             _displayedAlarms = null;
             return;
         }
+        alarms = alarms.Where(a => _services.CanManageSpeakerAlarm(a.DeviceId)).ToArray();
         if (_displayedAlarms != null && _displayedAlarms.SequenceEqual(alarms) && _alarmOwner == api) return;
         _displayedAlarms = alarms;
         _alarmOwner = api;
@@ -730,8 +793,8 @@ public sealed partial class SpeakersPage : Page
             if (alarm.IsRinging || alarm.IsSnoozed)
                 info.Children.Add(new TextBlock { Text = alarm.IsRinging ? "响铃中" : "延后中", Foreground = new SolidColorBrush(palette.Ink) });
 
-            var snoozeBtn = new Button { Content = "延后 5 分", CornerRadius = new CornerRadius(9), Padding = new Thickness(10, 5, 10, 5) };
-            var stopBtn = new Button { Content = "停止", CornerRadius = new CornerRadius(9), Padding = new Thickness(10, 5, 10, 5) };
+            var snoozeBtn = new Button { Content = "延后 5 分", Style = (Style)Application.Current.Resources["TfCompactButtonStyle"] };
+            var stopBtn = new Button { Content = "停止", Style = (Style)Application.Current.Resources["TfCompactButtonStyle"] };
             async Task ActAsync(bool stop)
             {
                 if (api != _services.ApiClient || !_services.CanUseHomeControl || _alarmActing ||
@@ -755,9 +818,9 @@ public sealed partial class SpeakersPage : Page
 
             if (editable)
             {
-                var editBtn = new Button { Content = "编辑", CornerRadius = new CornerRadius(9), Padding = new Thickness(10, 5, 10, 5) };
+                var editBtn = new Button { Content = "编辑", Style = (Style)Application.Current.Resources["TfCompactButtonStyle"] };
                 editBtn.Click += (_, _) => LoadAlarmIntoForm(alarm);
-                var testBtn = new Button { Content = "试响", CornerRadius = new CornerRadius(9), Padding = new Thickness(10, 5, 10, 5) };
+                var testBtn = new Button { Content = "试响", Style = (Style)Application.Current.Resources["TfCompactButtonStyle"] };
                 testBtn.Click += async (_, _) =>
                 {
                     var result = await _services.ApiClient.TestAlarmAsync(alarm.Id);
@@ -766,7 +829,7 @@ public sealed partial class SpeakersPage : Page
                 };
                 var toggle = new ToggleSwitch { IsOn = alarm.Enabled, OnContent = "开", OffContent = "关", MinWidth = 72 };
                 toggle.Toggled += async (_, _) => SpeakerFeedbackText.Text = (await _services.ApiClient.ToggleAlarmAsync(alarm.Id, toggle.IsOn)).Message;
-                var delBtn = new Button { Content = "删除", CornerRadius = new CornerRadius(9), Padding = new Thickness(10, 5, 10, 5) };
+                var delBtn = new Button { Content = "删除", Style = (Style)Application.Current.Resources["TfCompactButtonStyle"] };
                 delBtn.Click += async (_, _) =>
                 {
                     var confirm = new ContentDialog
@@ -1240,6 +1303,7 @@ public sealed partial class SpeakersPage : Page
             return;
         }
         var deviceId = _alarmSpeakers[idx].DeviceId;
+        if (!_services.CanManageSpeakerAlarm(deviceId)) return;
         if (!ReadSchedule(out var hour, out var min, out var serverRepeat, out var mask))
         {
             AlarmPreviewText.Text = "请填写有效的时间并选择重复日";

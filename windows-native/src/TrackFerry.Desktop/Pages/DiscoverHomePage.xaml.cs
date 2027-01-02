@@ -492,9 +492,10 @@ public sealed partial class DiscoverHomePage : Page
         foreach (var spk in speakers.Take(3))
         {
             var s = spk;
-            var target = targets.FirstOrDefault(t => t.Id == s.DeviceId)
-                ?? targets.FirstOrDefault(t => string.Equals(t.Name, s.Name, StringComparison.OrdinalIgnoreCase))
-                ?? new OutputTarget(s.DeviceId, s.Name, OutputTargetKind.XiaoAiSpeaker, s.Model, s.Presence == "online", true, s.CurrentTrackTitle);
+            // 家中可以有同名音箱，控制目标按设备 ID 匹配。
+            var target = targets.FirstOrDefault(t => t.Kind == OutputTargetKind.XiaoAiSpeaker && t.Id == s.DeviceId)
+                ?? new OutputTarget(s.DeviceId, s.Name, OutputTargetKind.XiaoAiSpeaker, s.Model, s.Presence == "online", true, s.CurrentTrackTitle)
+                { CanTakeOverSpeaker = s.InAccount && s.Mode == "takeover" && s.TakeoverAllowed };
             var isOnline = s.Presence == "online";
             var playing = isOnline && s.IsPlaying && !string.IsNullOrWhiteSpace(s.CurrentTrackTitle);
 
@@ -766,8 +767,7 @@ public sealed partial class DiscoverHomePage : Page
             {
                 Background = B(Microsoft.UI.Colors.Transparent),
                 BorderThickness = new Thickness(0),
-                Padding = new Thickness(8, 6, 8, 6),
-                CornerRadius = new CornerRadius(9),
+                Padding = new Thickness(8, 3, 8, 3),
                 VerticalAlignment = VerticalAlignment.Center,
                 Content = favoriteIcon
             };
@@ -921,7 +921,7 @@ public sealed partial class DiscoverHomePage : Page
         if (_quickPicks.Count == 0) RenderQuickPicks(reshuffle: true);
         if (_quickPicks.Count > 0)
         {
-            await _services.PlaybackStore.PlayQueueAsync(_quickPicks, 0);
+            await _services.PlaybackStore.PlayQueueAsync(_quickPicks);
             _services.MainWindow?.ShowToast($"正在播放随手翻到的 {_quickPicks.Count} 首");
         }
     }
@@ -946,7 +946,7 @@ public sealed partial class DiscoverHomePage : Page
         }
         if (_services.PlaybackStore.CurrentTrack is null && _allTracks.Count > 0)
         {
-            await _services.PlaybackStore.PlayQueueAsync(_allTracks, 0);
+            await _services.PlaybackStore.PlayQueueAsync(_allTracks);
             return;
         }
         await _services.PlaybackStore.TogglePlayPauseAsync();

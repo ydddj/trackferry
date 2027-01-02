@@ -1,5 +1,6 @@
 package com.trackferry.nativeapp.ui
 
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -590,6 +591,7 @@ private fun AiVendorGrid(
 internal fun AiModeConfigSheet(
     speakers: List<SpeakerDeviceState>,
     initialSpeakerId: String = "",
+    initialTab: String = "model",
     onDismiss: () -> Unit,
     onSaved: (enabled: Boolean, enabledCount: Int, phrase: String) -> Unit,
 ) {
@@ -599,7 +601,7 @@ internal fun AiModeConfigSheet(
     val scope = rememberCoroutineScope()
     val isLive = com.trackferry.nativeapp.network.AdminApiHelper.rememberIsLive(app)
 
-    var tab by remember(initialSpeakerId) { mutableStateOf(if (initialSpeakerId.isNotBlank()) "devices" else "model") }
+    var tab by remember(initialSpeakerId) { mutableStateOf(if (initialSpeakerId.isNotBlank()) "devices" else initialTab) }
     var configLoaded by remember(isLive) { mutableStateOf(!isLive) }
     var loadError by remember(isLive) { mutableStateOf<String?>(null) }
     var reloadTick by remember(isLive) { mutableStateOf(0) }
@@ -1307,7 +1309,7 @@ internal fun AiModeConfigSheet(
                                 enabled = editEnabled,
                                 onSelect = { name -> previewDeviceId = speakers.firstOrNull { it.name == name }?.id.orEmpty() },
                             )
-                            Row(horizontalArrangement = Arrangement.spacedBy(DesignTokens.Layout.trackCoverRadiusDp)) {
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(DesignTokens.Layout.trackCoverRadiusDp)) {
                                 PwaButton(
                                     text = if (busyLabel == "本机试听") "合成中…" else "本机试听",
                                     kind = PwaBtnKind.Default,

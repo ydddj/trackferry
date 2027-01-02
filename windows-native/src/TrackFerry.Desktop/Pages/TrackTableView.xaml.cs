@@ -3,6 +3,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Data;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using System.Collections.Specialized;
 using System.Text.Json;
 using TrackFerry.CoreBridge.Data;
 using TrackFerry.CoreBridge.Models;
@@ -38,10 +39,14 @@ public sealed partial class TrackTableView : UserControl
             _services.MvTracks.Changed -= MarkMvs;
             _services.MvTracks.Changed += MarkMvs;
             MarkMvs();
+            ViewModel.DisplayedTracks.CollectionChanged += OnRowsChanged;
+            QueueRowNumbers();
         };
         Unloaded += (_, _) =>
         {
             _services.MvTracks.Changed -= MarkMvs;
+            ViewModel.DisplayedTracks.CollectionChanged -= OnRowsChanged;
+            TracksListView.LayoutUpdated -= RefreshRowNumbers;
             _opening?.Cancel();
         };
         TracksListView.KeyDown += async (_, e) =>
@@ -88,7 +93,8 @@ public sealed partial class TrackTableView : UserControl
     private void OnRowMvTapped(object sender, TappedRoutedEventArgs e) => e.Handled = true;
     private void OnRowMvDoubleTapped(object sender, DoubleTappedRoutedEventArgs e) => e.Handled = true;
 
-    public void BindTracks(IReadOnlyList<TrackItem> tracks, string? playlistId = null, bool ordered = false)
+    public void BindTracks(IReadOnlyList<TrackItem> tracks, string? playlistId = null, bool ordered = false,
+        bool albumTrackNumbers = false)
     {
         _opening?.Cancel();
         _pageGeneration++;
@@ -96,7 +102,7 @@ public sealed partial class TrackTableView : UserControl
         _nextPage = null;
         SourcePlaylistId = playlistId;
         _sourceOrdered = ordered;
-        _ = ViewModel.LoadExplicitTracks(tracks, _query);
+        _ = ViewModel.LoadExplicitTracks(tracks, _query, albumTrackNumbers);
         UpdateSortHeaders();
     }
 
@@ -163,13 +169,52 @@ public sealed partial class TrackTableView : UserControl
         }
     }
 
+    // 删除或拖动后，仍在屏幕上的行可能只换位置，不重新绑定内容。
+    // 在这次布局完成后只刷新已生成的行。尾部续页不影响已有序号。
+    private void OnRowsChanged(object? sender, NotifyCollectionChangedEventArgs change)
+    {
+        if (change.Action == NotifyCollectionChangedAction.Add &&
+            change.NewStartingIndex + change.NewItems?.Count == ViewModel.DisplayedTracks.Count) return;
+        QueueRowNumbers();
+    }
+
+    private void QueueRowNumbers()
+    {
+        TracksListView.LayoutUpdated -= RefreshRowNumbers;
+        TracksListView.LayoutUpdated += RefreshRowNumbers;
+    }
+
+    private void RefreshRowNumbers(object? sender, object args)
+    {
+        TracksListView.LayoutUpdated -= RefreshRowNumbers;
+        if (TracksListView.ItemsPanelRoot is not Panel panel) return;
+        foreach (var child in panel.Children)
+            if (child is ListViewItem { ContentTemplateRoot: { } root } row)
+                SetRowNumber(root, TracksListView.IndexFromContainer(row), row.Content);
+    }
+
+    private bool SetRowNumber(DependencyObject? root, int index, object? content)
+    {
+        if (root is null || FindDescendant<TextBlock>(root, "RowNumber") is not { } number) return false;
+        var text = ViewModel.RowNumber(index, content);
+        number.Text = text;
+        return text.Length != 0;
+    }
+
     private void OnContainerContentChanging(ListViewBase sender, ContainerContentChangingEventArgs args)
     {
-        if (args.InRecycleQueue || args.Item is not TrackItem track) return;
+        var root = args.ItemContainer.ContentTemplateRoot;
+        if (args.InRecycleQueue || args.Item is not TrackItem track)
+        {
+            SetRowNumber(root, -1, null);
+            return;
+        }
+        // 首次建行时模板可能还没就绪，等布局结束再按容器的最新位置补一次。
+        if (!SetRowNumber(root, args.ItemIndex, track)) QueueRowNumbers();
         args.ItemContainer.IsEnabled = track.CanPlay;
         if (_nextPage is not null && args.ItemIndex >= ViewModel.DisplayedTracks.Count - 16)
             _ = LoadPageAsync(_pageGeneration);
-        if (args.ItemContainer?.ContentTemplateRoot is DependencyObject root)
+        if (root is not null)
         {
             if (!_services.CanUseHomeControl && FindDescendant<Button>(root, "RowPushButton") is { } push)
                 push.Visibility = Visibility.Collapsed;
@@ -309,7 +354,7 @@ public sealed partial class TrackTableView : UserControl
             {
                 var ok = await store.PlayLibraryAsync(repository, request.Token, track, at, target, _query,
                     column == TrackSortColumn.Default ? null : rows => LibraryViewModel.Sort(rows, column, descending));
-                if (!request.IsCancellationRequested && (!ok || target != null))
+                if (!request.IsCancellationRequested && (ok ? target != null : !store.ShowingOfflineHint))
                     _services.MainWindow?.ShowToast(ok ? $"已在「{target!.Name}」播放" : store.StatusBanner);
             }
             finally { if (ReferenceEquals(_opening, request)) _opening = null; }
@@ -320,11 +365,11 @@ public sealed partial class TrackTableView : UserControl
         if (target == null || target.Kind == OutputTargetKind.LocalDesktop)
         {
             if (target != null) await store.SelectOutputTargetAsync(target);
-            await store.PlayQueueAsync(tracks, Math.Max(0, at), SourcePlaylistId, ordered: _sourceOrdered, onConfirmed: record);
+            await store.PlayQueueAsync(tracks, at, SourcePlaylistId, ordered: _sourceOrdered, onConfirmed: record);
         }
         else
         {
-            var ok = await store.PushQueueToTargetAsync(target, tracks, Math.Max(0, at), null, SourcePlaylistId, ordered: _sourceOrdered);
+            var ok = await store.PushQueueToTargetAsync(target, tracks, at, null, SourcePlaylistId, ordered: _sourceOrdered);
             if (ok && track != null) record?.Invoke(track);
             if (target.Kind != OutputTargetKind.LocalDesktop)
                 _services.MainWindow?.ShowToast(ok ? $"已推送至 {target.Name}" : store.StatusBanner);
@@ -364,7 +409,7 @@ public sealed partial class TrackTableView : UserControl
         playNow.Click += async (_, _) =>
         {
             if (_pagedRepository != null && selected.Count == 1) await PlayRowAsync(primary);
-            else await _services.PlaybackStore.PlayQueueAsync(selected, 0, SourcePlaylistId, ordered: _sourceOrdered,
+            else await _services.PlaybackStore.PlayQueueAsync(selected, -1, SourcePlaylistId, ordered: _sourceOrdered,
                 onConfirmed: IsSearchResults ? _services.RecordSearchChoice() : null);
         };
         flyout.Items.Add(playNow);

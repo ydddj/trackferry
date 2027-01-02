@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"trackferry/internal/cast"
+	"trackferry/internal/library"
 	"trackferry/internal/listrules"
 	"trackferry/internal/store"
 	"trackferry/internal/tv"
@@ -18,11 +19,18 @@ import (
 
 type tvDeviceKey struct{}
 
-// Snapshots carry track IDs; larger catalogs still fit beneath this separate body limit.
-func tvJSON(w http.ResponseWriter, r *http.Request, v any) bool {
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20))
+// 曲库歌只传编号。在线条目还有平台键、歌名和歌手，按每首最多约 1.5 KiB
+// 给队列接口留空间。普通命令和音箱接力仍限 2 MiB。
+const tvQueueBody = 32 << 20
+
+func tvJSON(w http.ResponseWriter, r *http.Request, v any, refs *tv.Refs) bool {
+	limit := int64(2 << 20)
+	if refs != nil {
+		limit = tvQueueBody
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(v); err != nil {
+	if err := dec.Decode(v); err != nil || refs != nil && (len(*refs) > tv.MaxQueue || dec.InputOffset() > (2<<20)+int64(len(*refs))*1536) {
 		writeError(w, 400, "bad_json", "电视播放数据无效或过大")
 		return false
 	}
@@ -32,19 +40,22 @@ func tvJSON(w http.ResponseWriter, r *http.Request, v any) bool {
 func (s *Server) tvSync(w http.ResponseWriter, r *http.Request) {
 	id, _ := r.Context().Value(tvDeviceKey{}).(string)
 	var h tv.Heartbeat
-	if !tvJSON(w, r, &h) {
+	if !tvJSON(w, r, &h, &h.Playback.Queue) {
 		return
 	}
 	p := h.Playback
-	if len(h.Epoch) == 0 || len(h.Epoch) > 80 || h.Sequence < 1 || len(p.Revision) > 80 || len(p.Entry) > 150 || len(p.List) > 300 || len(p.PlaylistID) > 512 ||
+	if len(h.Epoch) == 0 || len(h.Epoch) > 80 || h.Sequence < 1 || len(p.Revision) > 80 || len(p.Entry) > maxOnlineKey+64 || len(p.List) > 300 || len(p.PlaylistID) > 512 ||
 		p.Position < 0 || p.Duration < 0 || p.Count < 0 || p.Count > tv.MaxQueue || p.Index < 0 || (p.Count > 0 && p.Index >= p.Count) ||
 		(p.Queue != nil && len(p.Queue) != p.Count) || !slices.Contains([]string{"idle", "paused", "buffering", "playing", "ended", "error"}, p.Phase) ||
 		!validTVRefs(p.Queue) || !validTVRefs([]tv.Ref{p.Current}) ||
-		(h.Result != nil && (len(h.Result.ID) > 30 || len(h.Result.Message) > 400 || !slices.Contains([]string{"done", "failed"}, h.Result.State))) {
+		(h.Result != nil && (h.Result.Diagnosis != nil || len(h.Result.ID) > 30 || len(h.Result.Message) > 400 || !slices.Contains([]string{"done", "failed"}, h.Result.State))) {
 		writeError(w, 400, "bad_report", "电视播放状态无效")
 		return
 	}
 	update := s.Remote.Sync(id, h)
+	if update.PlaybackNew {
+		s.localProgress(playbackOwner(r), p.Current.Online, h.Epoch+":"+p.Entry, p.Position, p.Phase == "playing")
+	}
 	if update.PlaybackNew && s.Lists != nil && p.PlaylistID != "" && p.SessionMS > 0 && (p.Phase == "playing" || p.Phase == "paused" || p.Phase == "ended") {
 		s.recordTVProgress(r.Context(), p)
 	}
@@ -62,7 +73,7 @@ func (s *Server) recordTVProgress(ctx context.Context, p tv.Playback) {
 
 func validTVRefs(refs []tv.Ref) bool {
 	for _, x := range refs {
-		if x.ID < 0 || len(x.Online) > 200 || len(x.Title) > 400 || len(x.Artist) > 400 {
+		if x.ID < 0 || len(x.Online) > maxOnlineKey || len(x.Title) > 400 || len(x.Artist) > 400 {
 			return false
 		}
 	}
@@ -151,7 +162,7 @@ func (s *Server) outputSnapshot(w http.ResponseWriter, r *http.Request, app bool
 		from, _ := strconv.Atoi(q.Get("from"))
 		from = min(max(from, 0), len(queue))
 		p.Queue = nil
-		writeJSON(w, 200, map[string]any{"playback": p, "from": from, "items": s.tvMetadata(queue[from:min(from+listrules.Page, len(queue))])})
+		writeJSON(w, 200, map[string]any{"playback": p, "from": from, "items": s.tvQueueItems(queue[from:min(from+listrules.Page, len(queue))], true)})
 		return
 	}
 	if len(p.Queue) > tv.MaxQueue {
@@ -161,22 +172,31 @@ func (s *Server) outputSnapshot(w http.ResponseWriter, r *http.Request, app bool
 				return
 			}
 			p = stretch(p)
-			writeJSON(w, 200, map[string]any{"playback": p, "items": s.tvMetadata(p.Queue), "whole": false})
+			writeJSON(w, 200, map[string]any{"playback": p, "items": s.tvQueueItems(p.Queue, true), "whole": false})
 			return
 		}
 		p.Queue = nil
-		writeJSON(w, 200, map[string]any{"playback": p, "items": s.tvMetadata([]tv.Ref{p.Current}), "whole": false})
+		writeJSON(w, 200, map[string]any{"playback": p, "items": s.tvQueueItems([]tv.Ref{p.Current}, true), "whole": false})
 		return
 	}
-	rows := s.tvMetadata(p.Queue)
+	rows := s.tvQueueItems(p.Queue, true)
 	writeListJSON(w, r, len(rows), map[string]any{"playback": p, "items": rows})
 }
 
 func (s *Server) tvMetadata(refs []tv.Ref) []tvTrack {
+	return s.tvQueueItems(refs, false)
+}
+
+// 仅输出快照带曲库格式。命令和心跳仍用原有的 tv.Ref，音箱接力回包保持不变。
+func (s *Server) tvQueueItems(refs []tv.Ref, snapshot bool) []tvTrack {
 	rows := make([]tvTrack, 0, len(refs))
 	for _, ref := range refs {
 		if t, ok := s.Library.Track(ref.ID); ok && ref.ID > 0 {
-			rows = append(rows, tvTrackFrom(t))
+			item := tvTrackFrom(t)
+			if snapshot {
+				item.Format = t.Format
+			}
+			rows = append(rows, item)
 			continue
 		}
 		rows = append(rows, tvTrack{ID: ref.ID, Online: ref.Online, Title: ref.Title, Artist: ref.Artist})
@@ -186,6 +206,8 @@ func (s *Server) tvMetadata(refs []tv.Ref) []tvTrack {
 
 type tvCommandRequest struct {
 	tv.Command
+	Start     *int     `json:"index"` // distinguish a source without a selection from its first row
+	LoadID    string   `json:"load_id"`
 	Wait      bool     `json:"wait_for_confirmation"`
 	Source    string   `json:"source"`
 	SourceID  string   `json:"source_id"`
@@ -199,14 +221,46 @@ type tvCommandRequest struct {
 	From      *relayed `json:"from"` // load what another output plays, instead of items
 }
 
+// TV apps keep the full queue. A cast renderer only receives playable entries.
+func (s *Server) filterCast(w http.ResponseWriter, c *tv.Command) bool {
+	total := len(c.Items)
+	if c.Index < -1 || c.Index == -1 && c.Position != 0 || c.Action == "load" && c.Index >= total {
+		writeError(w, 409, "bad_queue", "队列或进度无效")
+		return false
+	}
+	var view library.SyncSnapshot
+	if s.Library != nil {
+		view = s.Library.Snapshot()
+	}
+	rows, at, err := library.OutputQueue(c.Items, c.Index, func(ref tv.Ref) error { return view.PushError(ref.ID, s.Stream.PushError) })
+	if err != nil {
+		writeError(w, 409, "cannot_push", err.Error())
+		return false
+	}
+	if n := total - len(rows); n > 0 {
+		reportSkipped(w)(n)
+	}
+	c.Items, c.Index = rows, max(at, 0)
+	return true
+}
+
 func (s *Server) tvCommand(w http.ResponseWriter, r *http.Request) {
 	var req tvCommandRequest
-	if !tvJSON(w, r, &req) {
+	if !tvJSON(w, r, &req, &req.Items) {
 		return
 	}
 	c := req.Command
+	if req.Start != nil {
+		c.Index = *req.Start
+	}
+	c.Total = 0
+	c.UndoLoad = req.LoadID
+	if req.LoadID != "" && (c.Action != "pause" || len(req.LoadID) > 30) {
+		writeError(w, 400, "bad_command", "只能撤回本次接力")
+		return
+	}
 	if len(c.Items) > tv.MaxQueue || !validTVRefs(c.Items) || c.Position < 0 || c.Position > (7*24*time.Hour).Milliseconds() ||
-		len(c.Revision) > 80 || len(c.Entry) > 150 || len(c.List) > 300 || len(c.PlaylistID) > 512 || !slices.Contains([]string{"", "loop", "shuffle", "one", "order"}, c.Mode) ||
+		len(c.Revision) > 80 || len(c.Entry) > maxOnlineKey+64 || len(c.List) > 300 || len(c.PlaylistID) > 512 || !slices.Contains([]string{"", "loop", "shuffle", "one", "order"}, c.Mode) ||
 		!slices.Contains([]string{"play", "pause", "stop", "next", "previous", "seek", "jump", "mode", "remove", "load", "insert", "volume"}, c.Action) ||
 		c.Action == "volume" && (c.Volume == nil || *c.Volume < 0 || *c.Volume > 100) {
 		writeError(w, 400, "bad_command", "播放指令无效")
@@ -228,13 +282,16 @@ func (s *Server) tvCommand(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !kept && len(items) > tv.MaxQueue {
-			if req.From.Session == "" {
-				writeError(w, 400, "large_queue", "队列超过电视支持的长度")
+			if index < 0 || index >= len(items) {
+				writeError(w, 409, "moved", "播放位置已变化")
 				return
 			}
-			// 电视自己存列表，装不下整份：从正在放的那首起能带多少带多少，快到末尾时往前补
-			at := min(index, len(items)-tv.MaxQueue)
-			items, index = items[at:at+tv.MaxQueue], index-at
+			items, index = tvAvailable(s, items, index)
+			c.Total = len(items)
+			items, index = tvWindow(items, index, c.Mode == "shuffle")
+		}
+		if kept && c.Index == -1 && req.From.Session != "" && req.From.Swap == nil {
+			index = -1
 		}
 		c.Items, c.Index = refsOf(items), index
 	}
@@ -243,7 +300,7 @@ func (s *Server) tvCommand(w http.ResponseWriter, r *http.Request) {
 			writeError(w, 400, "bad_command", "每次只发送一个队列")
 			return
 		}
-		list, songs, ok := s.collectSongs(w, r, req.Source, req.SourceID, req.Name, req.Picks, req.Only, req.Order, kept)
+		list, songs, _, total, ok := s.tvList(w, r, req.Source, req.SourceID, req.Name, req.Picks, req.Only, req.Order, !kept, kept)
 		if !ok {
 			return
 		}
@@ -261,19 +318,29 @@ func (s *Server) tvCommand(w http.ResponseWriter, r *http.Request) {
 		at, found := startOf(songs, req.Ref, req.TrackID)
 		switch {
 		case !found:
-			c.Index = -1
+			writeError(w, 409, "bad_queue", "没有可播放的队列，或选中的曲目已移走")
+			return
 		case at >= 0:
 			c.Index = at
+		case kept && req.Start != nil:
+			// An explicit index, including zero, takes precedence over saved progress.
 		case req.FromStart && req.Source == "folder":
 			c.Index, c.Position = 0, 0
 		case c.Position == 0 && c.Index == 0:
 			if idx, savedPos, ok := resumeStart(songs, s.resumeOf(r.Context(), key, rules, songs)); ok {
 				c.Index, c.Position = idx, savedPos
+				at = idx
 			}
 		}
-		if !kept && len(songs) > tv.MaxQueue {
-			writeError(w, 400, "large_queue", "队列超过电视支持的长度")
-			return
+		if kept && req.Start == nil && at < 0 && c.Position == 0 {
+			c.Index = -1
+		}
+		if !kept && total > tv.MaxQueue && c.Index >= 0 && c.Index < len(songs) {
+			c.Total = total
+			if at < 0 && c.Index == 0 && c.Position == 0 && c.Mode == "shuffle" {
+				c.Index = -1
+			}
+			songs, c.Index = tvWindow(songs, c.Index, c.Mode == "shuffle")
 		}
 		c.Items = make([]tv.Ref, 0, len(songs))
 		for _, x := range songs {
@@ -281,13 +348,29 @@ func (s *Server) tvCommand(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if req.Source == "" && req.From == nil && c.Action == "load" {
+		// 本机有整份队列时只上传电视能装下的一段。总数放在查询参数，旧服可忽略。
+		if total, ok := queryInt(r, "total", 0); !kept && ok && total > tv.MaxQueue && c.Index >= 0 && c.Index < len(c.Items) {
+			c.Total = total
+			c.Items, c.Index = tvAvailable(s, c.Items, c.Index)
+		}
 		if c.Drift == nil {
 			legacy := len(c.Items) == 1
 			c.Drift = &legacy
 		}
 		if *c.Drift && len(c.Items) == 1 && c.Index == 0 {
-			for _, id := range s.withRandom(c.Items[0].ID)[1:] {
+			for _, id := range s.withRandom(c.Items[0].ID, kept)[1:] {
 				c.Items = append(c.Items, tv.Ref{ID: id})
+			}
+		}
+	}
+	if kept && (c.Action == "load" || c.Action == "insert") && len(c.Items) > 0 && !s.filterCast(w, &c) {
+		return
+	}
+	// 电视会把同一批引用再发给 resolve。曲库歌只需编号，避免长标题撑破请求上限。
+	if c.Total > 0 {
+		for i, x := range c.Items {
+			if x.ID > 0 {
+				c.Items[i] = tv.Ref{ID: x.ID}
 			}
 		}
 	}
@@ -325,7 +408,10 @@ func (s *Server) tvCommand(w http.ResponseWriter, r *http.Request) {
 		s.confirmTVHandoff(w, r, id, result.ID)
 		return
 	}
-	writeJSON(w, 202, result)
+	writeJSON(w, 202, struct {
+		tv.Result
+		Skipped int `json:"skipped,omitempty"`
+	}{result, skippedCount(w)})
 }
 
 func (s *Server) tvCommandStatus(w http.ResponseWriter, r *http.Request) {
@@ -339,9 +425,9 @@ func (s *Server) tvCommandCancel(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) tvResolve(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Items []tv.Ref `json:"items"`
+		Items tv.Refs `json:"items"`
 	}
-	if !tvJSON(w, r, &req) {
+	if !tvJSON(w, r, &req, &req.Items) {
 		return
 	}
 	if len(req.Items) > tv.MaxQueue || !validTVRefs(req.Items) {

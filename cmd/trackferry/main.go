@@ -35,6 +35,7 @@ import (
 	"trackferry/internal/auth"
 	"trackferry/internal/cache"
 	"trackferry/internal/config"
+	"trackferry/internal/diagnosis"
 	"trackferry/internal/feiniu"
 	"trackferry/internal/fscheck"
 	"trackferry/internal/home"
@@ -69,6 +70,7 @@ var (
 )
 
 func main() {
+	diagnosis.Version = version
 	cmd := "serve"
 	if len(os.Args) > 1 {
 		cmd = os.Args[1]
@@ -359,7 +361,7 @@ func serve() error {
 		devs := make([]store.DiscoveredDevice, 0, len(found))
 		for _, d := range found {
 			devs = append(devs, store.DiscoveredDevice{DeviceID: d.DeviceID, Name: d.Name, Alias: d.Alias,
-				Model: d.Model, Hardware: d.Hardware, MiotDID: d.MiotDID, Presence: d.Presence, Account: d.Account})
+				Model: d.Model, Hardware: d.Hardware, Firmware: d.Firmware, MiotDID: d.MiotDID, Presence: d.Presence, Account: d.Account})
 		}
 		res, err := st.SyncDevices(ctx, devs, time.Now())
 		if err == nil {
@@ -469,15 +471,6 @@ func serve() error {
 			}
 		}
 	}()
-	go engine.Refresh(ctx, func() (out []string) {
-		devs, _ := st.Devices(ctx)
-		for _, d := range devs {
-			if d.InAccount && d.Mode == store.ModeTakeover {
-				out = append(out, d.DeviceID)
-			}
-		}
-		return out
-	})
 	go engine.RecoverVolumes(ctx) // a crash mid-takeover must not leave a speaker muted
 	packaged := os.Getenv("TRACKFERRY_PACKAGED") != ""
 	musicDir := cfg.MusicDir
@@ -649,8 +642,6 @@ func serve() error {
 		}
 		return d.Name
 	}
-	// athome: a song from a music server people added that they did not ask to keep here.
-	athome := func(source string) bool { return sources.Shapes(source) && !servers.Keeps(source) }
 	dispatcher := &takeover.Dispatcher{Live: hub, Name: speakerName, Engine: engine, Store: st, Router: router, Streams: streams, Log: log,
 		// Lossless songs reach it as MP3 when it is set so, or is a model known to stay silent on
 		// them. What cannot be converted (no ffmpeg, not 飞牛's) is played as it is.
@@ -698,33 +689,8 @@ func serve() error {
 			}
 			return kept.Opener(f, p, remote)
 		},
-		Keep: func(rt *routing.Route) {
-			if kept == nil || athome(rt.Found().Candidate.Source) {
-				return
-			}
-			defer logx.Recover(log, "缓存")
-			kctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
-			defer cancel()
-			f := rt.Found()
-			form := ""
-			open := sources.Opener(f)
-			original := false
-			if sources.Shapes(f.Candidate.Source) {
-				form = "mp3"
-				if servers.KeepsOriginal(f.Candidate.Source) && cache.Keeps(f.Candidate.Format) {
-					form = f.Candidate.Format
-					original = true
-				}
-				open = sources.OpenerFor(f, online.Player{Format: form, Original: original})
-			}
-			err := kept.Keep(kctx, f, rt.Asked(), open, form)
-			if original && (errors.Is(err, cache.ErrFetch) || errors.Is(err, cache.ErrNotForm) || errors.Is(err, cache.ErrTooBig)) {
-				err = kept.Keep(kctx, f, rt.Asked(), sources.OpenerFor(f, online.Player{Format: "mp3"}), "")
-			}
-			if err != nil && ctx.Err() == nil {
-				log.Warn("缓存　没有存下", "音频", rt.Label(), "原因", cache.Reason(err))
-			}
-		}}
+	}
+	configureSongKeeper(ctx, dispatcher, kept, sources, servers)
 	obs := observe.New(xm, st, log, observe.DefaultIntervalMS*time.Millisecond)
 	obs.Apply(observe.LoadPrefs(ctx, st))
 	obs.Live = hub
@@ -733,13 +699,6 @@ func serve() error {
 	dispatcher.FavoriteReport, dispatcher.PutReport = shelf.WriteFavorites, shelf.WriteNamed
 	dispatcher.CreatePlaylist, dispatcher.PutPlaylist = shelf.CreateLocal, shelf.Put
 	dispatcher.RecordProgress = shelf.RecordPlaylistProgress
-	if kept != nil {
-		dispatcher.Skipped = func(rt *routing.Route, why string) {
-			if !athome(rt.Found().Candidate.Source) {
-				kept.Skipped(rt.Found().Candidate.Title, why)
-			}
-		}
-	}
 	dispatcher.Create = func(ctx context.Context, name string) (string, error) {
 		l, err := shelf.Create(ctx, name)
 		return l.Name, err
@@ -793,12 +752,45 @@ func serve() error {
 			pushes.Emit(hooks.SongMissing, map[string]any{"title": in.Title, "artist": in.Artist, "said": f.Said, "device": f.Device, "reason": rt.Reason})
 		}
 	}
-	dispatcher.Random = func(n int) []int64 { return takeover.Following(ctx, st, lib, n) }
-	dispatcher.Draw = func(n int) []int64 { return takeover.Draw(ctx, st, lib, n) }
+	dispatcher.Random = func(n int) []int64 { return takeover.Following(ctx, st, lib, n, streams.PushError) }
+	dispatcher.Draw = func(n int) []int64 { return takeover.Draw(ctx, st, lib, n, streams.PushError) }
 	played := func(dev, title, artist string, track int64) {
 		dispatcher.Drop(dev) // a song sent by hand ends a list
 		dispatcher.Remember(dev, title, artist, track, "")
 	}
+	if err := engine.StartSleepTimers(ctx, dispatcher, func() time.Time {
+		status := xm.Status()
+		if !status.Linked || status.RelinkRequired {
+			return time.Time{}
+		}
+		return status.LinkedAt
+	}); err != nil {
+		return fmt.Errorf("恢复睡眠定时: %w", err)
+	}
+	atHome := home.New(home.Source{Hub: hub, Devices: st.Devices, Pending: st.PendingVolumes, Status: xm.PlayStatus, Queue: api.HomeQueue(dispatcher), Ready: streams.Ready,
+		Colors: func(ctx context.Context, id string) []string {
+			resp, err := lib.ServerCover(ctx, id, "160")
+			if err != nil {
+				return nil
+			}
+			defer resp.Body.Close()
+			pic, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+			if err != nil {
+				return nil
+			}
+			return home.Colors(pic)
+		}}, log, home.DefaultCadence)
+	engine.Playback = atHome
+	dispatcher.OnStop = atHome.Stopped
+	go engine.Refresh(ctx, func() (out []string) {
+		devs, _ := st.Devices(ctx)
+		for _, d := range devs {
+			if d.InAccount && d.Mode == store.ModeTakeover {
+				out = append(out, d.DeviceID)
+			}
+		}
+		return out
+	})
 	alarmSvc := setupAlarms(ctx, cfg.DataDir, cfg.HolidayURL, st, xm, engine, dispatcher, router, lib, shelf, streams, hub, log)
 	obs.Follows = dispatcher.Follows
 	obs.OnCommand(func(ctx context.Context, c store.Command, hardware, mode string) {
@@ -808,9 +800,6 @@ func serve() error {
 		dispatcher.OnCommand(ctx, c, hardware, mode)
 	})
 	obs.OnOther = func(id string, r xiaomi.Record) {
-		if slices.Contains(r.AnswerTypes, "AUDIO") {
-			dispatcher.Forget(id)
-		}
 		if intent.Volume(r.Query) {
 			go engine.Turned(ctx, id)
 		}
@@ -820,16 +809,13 @@ func serve() error {
 			stop = true
 		}
 		heard := takeover.Heard{Stop: stop, Audio: slices.Contains(r.AnswerTypes, "AUDIO"), Answer: utf8.RuneCountInString(r.Answer)}
-		engine.Hear(id, heard)
+		dispatcher.OnOther(ctx, id, r.Time, heard)
 		if pair, ok, err := st.StereoPairForDevice(ctx, id); err == nil && ok && pair.Active() && pair.PeerDeviceID == id {
 			peer, perr := st.Device(ctx, id)
 			lead, lerr := st.Device(ctx, pair.LeadDeviceID)
 			if perr == nil && lerr == nil && peer.InAccount && peer.Mode == store.ModeTakeover && dispatcher.Allowed(peer.DeviceID) &&
 				lead.InAccount && lead.Mode == store.ModeTakeover && dispatcher.Allowed(lead.DeviceID) {
-				if slices.Contains(r.AnswerTypes, "AUDIO") {
-					dispatcher.Forget(pair.LeadDeviceID)
-				}
-				engine.Hear(pair.LeadDeviceID, heard)
+				dispatcher.OnOther(ctx, pair.LeadDeviceID, r.Time, heard)
 			}
 		}
 	}
@@ -901,19 +887,6 @@ func serve() error {
 	checker.MigrateLegacyTVCache(filepath.Join(update.Dir(cfg.DataDir), "tv"))
 	go checker.Run(ctx)
 	fund := &funding.Keeper{Client: checker.Client, Enabled: cfg.UpdateCheck, File: filepath.Join(update.Dir(cfg.DataDir), "funding.json"), Log: log}
-	atHome := home.New(home.Source{Hub: hub, Devices: st.Devices, Pending: st.PendingVolumes, Status: xm.PlayStatus, Queue: api.HomeQueue(dispatcher), Ready: streams.Ready,
-		Colors: func(ctx context.Context, id string) []string {
-			resp, err := lib.ServerCover(ctx, id, "160")
-			if err != nil {
-				return nil
-			}
-			defer resp.Body.Close()
-			pic, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-			if err != nil {
-				return nil
-			}
-			return home.Colors(pic)
-		}}, log, home.DefaultCadence)
 	go atHome.Run(ctx)
 	tvEndpoint := listenTV(cfg.TVListen, private, st, log)
 	options := api.Options{
@@ -938,16 +911,27 @@ func serve() error {
 			Progress: func(ctx context.Context, p tv.Playback) {
 				_ = shelf.RecordPlaylistProgress(ctx, p.PlaylistID, store.PlaylistProgress{TrackID: p.Current.ID, Online: p.Current.Online, Position: p.Position, Finished: p.Phase == "ended", SessionMS: p.SessionMS, SampleMS: time.Now().UnixMilli()})
 			},
+			Warm: func(ref tv.Ref) {
+				if t, ok := lib.Track(ref.ID); ok {
+					if copy, err := lib.Snapshot().OutputCopy(t, streams.PushError); err == nil && (stream.NeedsCopy(copy) || copy.Cue != nil && copy.Cue.Local == nil) {
+						streams.WarmMP3(copy.Path)
+					}
+				}
+			},
 			Prepare: func(ctx context.Context, ref tv.Ref) (cast.Media, error) {
 				if streams.Ready() != nil {
-					return cast.Media{}, errors.New("还没填取歌地址（设置 → 小爱音箱 → 取歌地址），设备取不到歌")
+					return cast.Media{}, errors.New("还没填取歌地址（设置 → 小爱音箱 → 音箱取歌地址），设备取不到歌")
 				}
 				if ref.ID > 0 {
 					t, ok := lib.Track(ref.ID)
 					if !ok {
 						return cast.Media{}, errors.New("曲库里没有这首歌了")
 					}
-					return castTrack(ctx, t, st, streams, log)
+					copy, err := lib.Snapshot().OutputCopy(t, streams.PushError)
+					if err != nil {
+						return cast.Media{}, err
+					}
+					return castTrack(ctx, copy, st, streams, log)
 				}
 				rt, err := dispatcher.Online(ctx, ref.Online)
 				if err != nil {
@@ -1009,7 +993,7 @@ func serve() error {
 		return err
 	}
 	if len(cfg.Legacy) > 0 {
-		log.Warn("配置　config.yaml 里的 devices 已不使用，音箱在管理页设置")
+		log.Warn("配置　config.yaml 里的 devices 已不使用，请到「设置 → 小爱音箱 → 音箱」管理音箱")
 	}
 	or := func(yes bool, a, b string) string {
 		if yes {
@@ -1131,7 +1115,7 @@ func resetAdmin() error {
 		return err
 	}
 	fmt.Println("管理密码已清除，所有浏览器已退出登录。")
-	fmt.Println("设好新密码后，管理员用户名恢复为 admin，可以再到「家庭成员」里改。")
+	fmt.Println("设好新密码后，管理员用户名恢复为 admin，可以再到「设置 → 设备与安全 → 家庭成员」里改。")
 	logx.SetupCode(os.Stdout, code, cfg.PublicBaseURL)
 	return nil
 }
@@ -1180,6 +1164,9 @@ func (c *countWriter) Write(p []byte) (int, error) {
 }
 
 func libraryStreams(lib *library.Library, streams *stream.Server, fn *feiniu.Manager, log *slog.Logger) {
+	if streams.FFmpeg() {
+		lib.Inspector = streams.MP3
+	}
 	lib.CueCache = &feiniu.CueCache{Manager: fn, MP3: streams.MP3}
 	fn.IndexedCue = lib.IsCue
 	fn.IndexedSingle = lib.IsFeiniuSingle
@@ -1194,7 +1181,7 @@ func libraryStreams(lib *library.Library, streams *stream.Server, fn *feiniu.Man
 		srv library.Server
 		t   store.TrackRow
 	}
-	copies := func(rel string) []copyAt {
+	copiesFrom := func(rel string, accept func(library.Server) bool) []copyAt {
 		var out []copyAt
 		all := lib.CopiesAt(rel)
 		for _, t := range all {
@@ -1202,37 +1189,66 @@ func libraryStreams(lib *library.Library, streams *stream.Server, fn *feiniu.Man
 			if t.Cue != nil {
 				continue
 			}
-			// A WMA original and its compatibility copy must come from the
+			// An original and its compatibility copy must come from the
 			// same file. A twin can have a different encoding or different cuts.
-			if t.Path != rel && (t.Format == "wma" || all[0].Format == "wma") {
+			if t.Path != rel && (t.Format == "wma" || all[0].Format == "wma" || stream.NeedsCopy(t) || stream.NeedsCopy(all[0])) {
 				continue
 			}
-			if srv := lib.ServerOf(t.Path); srv != nil && t.Remote() && srv.Ready() {
+			if srv := lib.ServerOf(t.Path); srv != nil && t.Remote() && accept(srv) {
 				out = append(out, copyAt{srv, t})
 			}
 		}
 		return out
 	}
-	wmaFile := func(t store.TrackRow) stream.WMAFile {
-		scope := lib.CueCache.Scope()
-		if scope == "" || t.Format != "wma" || t.GUID == "" || t.Path != library.RemotePrefix+t.GUID || t.StreamGUID != "" {
-			return stream.WMAFile{}
+	copies := func(rel string) []copyAt { return copiesFrom(rel, library.Server.Ready) }
+	// A short request (even for favourites) can put a linked media server
+	// in a 30s cooldown. A successful audio probe restores normal selection.
+	streams.RetryRemote = func(rel string) stream.Opener {
+		all := copiesFrom(rel, func(srv library.Server) bool {
+			s, ok := srv.(interface{ CoolingDown() bool })
+			return ok && srv.Linked() && s.CoolingDown()
+		})
+		if len(all) == 0 {
+			return nil
+		}
+		c := all[0]
+		return func(ctx context.Context, rng string) (*http.Response, error) {
+			return c.srv.Open(ctx, c.t.AudioGUID(), rng)
+		}
+	}
+	originalFile := func(t store.TrackRow) stream.OriginalFile {
+		srv := lib.ServerOf(t.Path)
+		if srv == nil || t.GUID == "" || t.Path != srv.Prefix()+t.GUID || t.StreamGUID != "" || t.Format != "wma" && !stream.NeedsCopy(t) {
+			return stream.OriginalFile{}
+		}
+		var scope string
+		if srv.Kind() == library.KindFeiniu {
+			scope = lib.CueCache.Scope()
+		} else if account, ok := srv.(interface{ AudioScope() string }); ok {
+			scope = account.AudioScope()
+		}
+		if scope == "" {
+			return stream.OriginalFile{}
 		}
 		// A GUID can survive a replacement or be reused by another account.
-		raw, _ := json.Marshal([]any{scope, t.GUID, t.FilePath, t.AddedMS, t.MTimeMS, t.Bits})
-		return stream.WMAFile{
-			Version:    fmt.Sprintf("%x", sha256.Sum256(raw)),
+		identity := []any{scope, t.GUID, t.FilePath, t.AddedMS, t.MTimeMS, t.Bits}
+		if t.Format != "wma" {
+			identity = append(identity, t.Format)
+		}
+		raw, _ := json.Marshal(identity)
+		return stream.OriginalFile{
+			Version: fmt.Sprintf("%x", sha256.Sum256(raw)), Format: t.Format, ServerTags: srv.Kind() != library.KindFeiniu,
 			Size:       t.Size,
 			Duration:   time.Duration(t.DurationMS) * time.Millisecond,
 			SampleRate: t.SampleRate,
 		}
 	}
-	streams.WMAFile = func(rel string) stream.WMAFile {
+	streams.OriginalFile = func(rel string) stream.OriginalFile {
 		all := copies(rel)
 		if len(all) == 0 || all[0].t.Path != rel {
-			return stream.WMAFile{}
+			return stream.OriginalFile{}
 		}
-		return wmaFile(all[0].t)
+		return originalFile(all[0].t)
 	}
 	streams.Remote = func(rel string) (stream.Opener, string) {
 		all := copies(rel)
@@ -1240,23 +1256,23 @@ func libraryStreams(lib *library.Library, streams *stream.Server, fn *feiniu.Man
 			return nil, ""
 		}
 		format := all[0].t.Format
-		if format == "wma" {
+		if format == "wma" || stream.NeedsCopy(all[0].t) {
 			c := all[0]
-			file := wmaFile(c.t)
+			file := originalFile(c.t)
 			if file.Version == "" {
-				return nil, ".wma"
+				return nil, "." + format
 			}
 			return func(ctx context.Context, rng string) (*http.Response, error) {
-				if streams.WMAFile(rel) != file {
+				if streams.OriginalFile(rel) != file {
 					return nil, feiniu.ErrCueChanged
 				}
 				resp, err := c.srv.Open(ctx, c.t.GUID, rng)
-				if err == nil && streams.WMAFile(rel) != file {
+				if err == nil && streams.OriginalFile(rel) != file {
 					resp.Body.Close()
 					return nil, feiniu.ErrCueChanged
 				}
 				return resp, err
-			}, ".wma"
+			}, "." + format
 		}
 		all = slices.DeleteFunc(all, func(c copyAt) bool { return c.t.Format != format })
 		ext := format
@@ -1276,6 +1292,14 @@ func libraryStreams(lib *library.Library, streams *stream.Server, fn *feiniu.Man
 			return nil, err
 		}, "." + ext
 	}
+	streams.CanTranscode = func(rel string) bool {
+		for _, c := range copies(rel) {
+			if c.t.GUID != "" {
+				return true
+			}
+		}
+		return false
+	}
 	streams.Transcode = func(ctx context.Context, rel string, kbps int, w io.Writer) error {
 		all := copies(rel)
 		if len(all) == 0 {
@@ -1290,7 +1314,7 @@ func libraryStreams(lib *library.Library, streams *stream.Server, fn *feiniu.Man
 			cw := &countWriter{w: w}
 			var short time.Duration
 			short, err = c.srv.MP3(ctx, c.t.GUID, kbps, c.t.SampleRate, cw)
-			if err == nil && c.t.Format == "wma" && c.t.SampleRate == 48000 {
+			if err == nil && (c.t.Format == "wma" || stream.NeedsCopy(c.t) && short != 0) && c.t.SampleRate == 48000 {
 				// At 48 kHz each constant-rate MP3 frame is exactly 24 ms.
 				if kbps <= 0 || short < 0 || short > 2100*time.Millisecond {
 					return io.ErrUnexpectedEOF
@@ -1299,7 +1323,7 @@ func libraryStreams(lib *library.Library, streams *stream.Server, fn *feiniu.Man
 				if c.t.DurationMS > 0 && (got+short-time.Duration(c.t.DurationMS)*time.Millisecond).Abs() > 250*time.Millisecond {
 					return io.ErrUnexpectedEOF
 				}
-			} else if err == nil && c.t.Format == "wma" && short != 0 {
+			} else if err == nil && (c.t.Format == "wma" || stream.NeedsCopy(c.t)) && short != 0 {
 				return io.ErrUnexpectedEOF
 			}
 			if err == nil && short > 0 {
@@ -1318,9 +1342,18 @@ func castTrack(ctx context.Context, t store.TrackRow, st *store.Store, streams *
 	label := strings.Trim(t.Artist+" - "+t.Title, " -")
 	var h *stream.Handle
 	var err error
-	// Lossless songs as MP3, for a TV that does not play them, when chosen (设置 → 音质).
+	if err := streams.PushError(t); err != nil {
+		return cast.Media{}, err
+	}
+	if stream.NeedsCopy(t) {
+		h, err = takeover.RequiredMP3(ctx, streams, t, label)
+		if err != nil {
+			return cast.Media{}, err
+		}
+	}
+	// Lossless songs as MP3, for a TV that does not play them, when chosen (设置 → 播放 → 音质).
 	// What cannot be converted (no ffmpeg, not 飞牛's, not lossless) goes as it is.
-	if v, _ := st.Setting(ctx, api.CastMP3Setting); v == "1" && t.Format != "wma" && (t.Cue == nil || t.Cue.Local != nil) {
+	if v, _ := st.Setting(ctx, api.CastMP3Setting); h == nil && v == "1" && t.Format != "wma" && (t.Cue == nil || t.Cue.Local != nil) {
 		mctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 		h, err = streams.SongMP3(mctx, t.Path, label, d)
 		cancel()
@@ -1336,5 +1369,5 @@ func castTrack(ctx context.Context, t store.TrackRow, st *store.Store, streams *
 	}
 	// DLNA 与 Chromecast 固定优先使用在家地址，没填时再回退到在外地址。
 	u := h.URLWithBase(streams.PreferredHomeBase())
-	return cast.Media{URL: u, Type: stream.TypeOf(u), Title: t.Title, Artist: t.Artist, Album: t.Album, Duration: d}, nil
+	return cast.Media{URL: u, Type: stream.TypeOf(u), Title: t.Title, Artist: t.Artist, Album: t.Album, Duration: h.Duration}, nil
 }

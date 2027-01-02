@@ -7,7 +7,7 @@ namespace TrackFerry.CoreBridge.Audio;
 /// 原生 Rust `tf-audio-desktop` 音频引擎封装。
 /// 当原生 DLL 不可用时自动无缝委托至 <see cref="SynthFallbackAudioEngine"/>，确保零崩溃运行。
 /// </summary>
-public sealed class NativeAudioEngine : IAudioEngine, IWmaAudioEngine
+public sealed partial class NativeAudioEngine : IAudioEngine, IWmaAudioEngine
 {
     private readonly SafeTfAudioHandle? _nativeHandle;
     private readonly IAudioEngine _fallback;
@@ -36,7 +36,18 @@ public sealed class NativeAudioEngine : IAudioEngine, IWmaAudioEngine
     public WasapiOutputMode OutputMode { get; private set; } = WasapiOutputMode.Shared;
     public bool AutoSampleRateSwitch { get; private set; } = true;
     public string? SelectedDeviceId { get; private set; }
-    public ReplayGainMode ReplayGainMode { get; set; } = ReplayGainMode.Track;
+    private ReplayGainMode _replayGainMode = ReplayGainMode.Track;
+    public ReplayGainMode ReplayGainMode
+    {
+        get => _replayGainMode;
+        set
+        {
+            _replayGainMode = value;
+            if (IsNativeBackend)
+                TfAudioNative.tf_audio_desktop_set_replay_gain(_nativeHandle!, (byte)value);
+            _fallback.ReplayGainMode = value;
+        }
+    }
 
     private int _crossfadeMs;
     public int CrossfadeMs
@@ -83,10 +94,10 @@ public sealed class NativeAudioEngine : IAudioEngine, IWmaAudioEngine
     }
 
     public static bool IsSandboxUri(string? streamUri) =>
-        string.IsNullOrWhiteSpace(streamUri) ||
-        streamUri.StartsWith("sandbox://", StringComparison.OrdinalIgnoreCase) ||
-        streamUri.StartsWith("sandbox-cache://", StringComparison.OrdinalIgnoreCase) ||
-        streamUri.StartsWith("sandbox-stream://", StringComparison.OrdinalIgnoreCase);
+        streamUri is not null &&
+        (streamUri.StartsWith("sandbox://", StringComparison.OrdinalIgnoreCase) ||
+         streamUri.StartsWith("sandbox-cache://", StringComparison.OrdinalIgnoreCase) ||
+         streamUri.StartsWith("sandbox-stream://", StringComparison.OrdinalIgnoreCase));
 
     private static string ResolveSandboxSynthStyle(TrackItem track)
     {
@@ -100,13 +111,22 @@ public sealed class NativeAudioEngine : IAudioEngine, IWmaAudioEngine
         return "ambient_teal";
     }
 
-    // 原生解码器不能打开 WMA。系统播放器只在共享输出、能沿用所选声卡时接手原件。
+    public bool HasLocalDecoder
+    {
+        get
+        {
+            try { return IsNativeBackend && TfAudioNative.tf_audio_desktop_has_decoder() != 0; }
+            catch (EntryPointNotFoundException) { return false; }
+        }
+    }
+
+    // 未安装扩展库时，WMA 仍可使用原先的系统播放器。
     private IWmaAudioEngine? SystemAudio => !_disposed && OutputMode == WasapiOutputMode.Shared &&
         (SelectedDeviceId ?? "default") == (_fallback.SelectedDeviceId ?? "default")
             ? _fallback as IWmaAudioEngine : null;
 
     public Task<bool> CanPlayWmaAsync(CancellationToken ct) =>
-        SystemAudio?.CanPlayWmaAsync(ct) ?? Task.FromResult(false);
+        HasLocalDecoder ? Task.FromResult(true) : SystemAudio?.CanPlayWmaAsync(ct) ?? Task.FromResult(false);
 
     public Task LoadWmaFileAsync(TrackItem track, string path, Action<WmaFailure> failed, CancellationToken ct) =>
         LoadCoreAsync(track, path, false, ct, failed);
@@ -114,9 +134,13 @@ public sealed class NativeAudioEngine : IAudioEngine, IWmaAudioEngine
     public Task LoadTrackAsync(TrackItem track, string streamUri, bool gaplessPreload = false, CancellationToken ct = default) =>
         LoadCoreAsync(track, streamUri, gaplessPreload, ct, null);
 
+    public Task LoadPausedAsync(TrackItem track, string streamUri, CancellationToken ct)
+        => LoadCoreAsync(track, streamUri, false, ct, null, startPaused: true);
+
     private async Task LoadCoreAsync(TrackItem track, string streamUri, bool gaplessPreload, CancellationToken ct,
-        Action<WmaFailure>? failed)
+        Action<WmaFailure>? failed, bool startPaused = false)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(streamUri);
         var isSandbox = IsSandboxUri(streamUri);
         var originalWma = failed is not null && WmaAudio.Original(streamUri);
         if (failed is not null && (isSandbox || !File.Exists(streamUri))) throw new FileNotFoundException();
@@ -180,8 +204,9 @@ public sealed class NativeAudioEngine : IAudioEngine, IWmaAudioEngine
             }
             else
             {
-                var replayGain = ReplayGainMode == ReplayGainMode.Off ? 0.0 : track.ReplayGainDb;
-                var nativePreload = (byte)(gaplessPreload ? 1 : 0);
+                var extended = HasLocalDecoder && track.IsOriginal(streamUri);
+                var replayGain = track.ReplayGainDb ?? double.NaN;
+                var nativePreload = (byte)(gaplessPreload ? 1 : startPaused ? 2 : 0);
                 if (Uri.TryCreate(streamUri, UriKind.Absolute, out var httpUri) &&
                     (httpUri.Scheme == Uri.UriSchemeHttp || httpUri.Scheme == Uri.UriSchemeHttps))
                 {
@@ -189,39 +214,43 @@ public sealed class NativeAudioEngine : IAudioEngine, IWmaAudioEngine
                     if (!string.IsNullOrEmpty(access.CachedPath) &&
                         await LoadNativeSourceAsync(
                             () => TfAudioNative.tf_audio_desktop_load_uri(_nativeHandle!, access.CachedPath, replayGain, nativePreload),
-                            myGen, gaplessPreload, effectiveCt).ConfigureAwait(false))
+                            myGen, gaplessPreload, effectiveCt, startPaused: startPaused).ConfigureAwait(false))
                     {
                         return;
                     }
 
                     if (!IsCurrentLoad(myGen, gaplessPreload, effectiveCt)) return;
                     using var ready = await Task.Run(
-                        () => PrepareHttpSource(httpUri.AbsoluteUri, access.Bearer, access.CachePath),
+                        () => PrepareHttpSource(httpUri.AbsoluteUri, access.Bearer, access.CachePath, extended),
                         CancellationToken.None).ConfigureAwait(false);
                     if (ready is { IsInvalid: false } &&
                         await LoadNativeSourceAsync(
                             () => TfAudioNative.tf_audio_desktop_load_prepared(_nativeHandle!, ready, replayGain, nativePreload),
-                            myGen, gaplessPreload, effectiveCt, streaming: true, cachePath: access.CachePath).ConfigureAwait(false))
+                            myGen, gaplessPreload, effectiveCt, streaming: true, cachePath: access.CachePath, startPaused: startPaused).ConfigureAwait(false))
                     {
                         return;
                     }
 
                     if (!IsCurrentLoad(myGen, gaplessPreload, effectiveCt)) return;
+                    // 网络中断不改音质，也不为探测 APE 再整首下载。
+                    if (extended) throw new IOException("原件读取失败。");
                     var prepared = _streamPreparer is null ? null :
                         await _streamPreparer(track, streamUri, effectiveCt).ConfigureAwait(false);
                     if (!string.IsNullOrWhiteSpace(prepared) && File.Exists(prepared) &&
                         await LoadNativeSourceAsync(
                             () => TfAudioNative.tf_audio_desktop_load_uri(_nativeHandle!, prepared, replayGain, nativePreload),
-                            myGen, gaplessPreload, effectiveCt).ConfigureAwait(false))
+                            myGen, gaplessPreload, effectiveCt, startPaused: startPaused).ConfigureAwait(false))
                     {
                         return;
                     }
                 }
-                else if (await LoadNativeSourceAsync(
-                    () => TfAudioNative.tf_audio_desktop_load_uri(_nativeHandle!, streamUri, replayGain, nativePreload),
-                    myGen, gaplessPreload, effectiveCt).ConfigureAwait(false))
+                else
                 {
-                    return;
+                    var result = TfNativeStatus.InternalError;
+                    if (await LoadNativeSourceAsync(
+                        () => result = TfAudioNative.tf_audio_desktop_load_uri(_nativeHandle!, streamUri, replayGain, nativePreload),
+                        myGen, gaplessPreload, effectiveCt, startPaused: startPaused).ConfigureAwait(false)) return;
+                    if (extended && result == TfNativeStatus.UnsupportedFormat) throw new OriginalDecodeException();
                 }
             }
         }
@@ -251,17 +280,24 @@ public sealed class NativeAudioEngine : IAudioEngine, IWmaAudioEngine
         await _fallback.LoadTrackAsync(track, streamUri, gaplessPreload, effectiveCt).ConfigureAwait(false);
     }
 
-    private SafeTfAudioSourceHandle? PrepareHttpSource(string uri, string? bearer, string? cachePath)
+    private SafeTfAudioSourceHandle? PrepareHttpSource(string uri, string? bearer, string? cachePath, bool extended)
     {
         if (_disposed) return null;
         try
         {
-            return new SafeTfAudioSourceHandle(
-                TfAudioNative.tf_audio_desktop_prepare_http(_nativeHandle!, uri, bearer, cachePath));
+            var source = TfAudioNative.tf_audio_desktop_prepare_stream_ex(_nativeHandle!, uri, bearer, cachePath,
+                out var decodeError, out var reason);
+            if (reason != IntPtr.Zero)
+            {
+                try { throw new AudioUnavailableException(System.Runtime.InteropServices.Marshal.PtrToStringUTF8(reason)!); }
+                finally { TfAudioNative.tf_audio_free_string(reason); }
+            }
+            if (extended && decodeError != 0) throw new OriginalDecodeException();
+            return new SafeTfAudioSourceHandle(source);
         }
         catch (EntryPointNotFoundException)
         {
-            return null;
+            return new SafeTfAudioSourceHandle(TfAudioNative.tf_audio_desktop_prepare_http(_nativeHandle!, uri, bearer, cachePath));
         }
         catch (ObjectDisposedException)
         {
@@ -274,7 +310,7 @@ public sealed class NativeAudioEngine : IAudioEngine, IWmaAudioEngine
 
     private async Task<bool> LoadNativeSourceAsync(
         Func<TfNativeStatus> load, long generation, bool preload, CancellationToken ct,
-        bool streaming = false, string? cachePath = null)
+        bool streaming = false, string? cachePath = null, bool startPaused = false)
     {
         if (!IsCurrentLoad(generation, preload, ct)) return false;
         await _nativeLoadGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
@@ -297,7 +333,7 @@ public sealed class NativeAudioEngine : IAudioEngine, IWmaAudioEngine
             _activeOnFallback = false;
             lock (_nativeStateLock)
             {
-                _nativeWasPlaying = true;
+                _nativeWasPlaying = !startPaused;
                 _nativeTrackEndedRaised = false;
             }
             await _fallback.StopAsync(ct).ConfigureAwait(false);
@@ -390,6 +426,7 @@ public sealed class NativeAudioEngine : IAudioEngine, IWmaAudioEngine
         CancellationToken ct = default)
     {
         // 切换设备和 MV 临时借还输出不能交错，只有实际切换成功才更新设置。
+        Interlocked.Increment(ref _outputRevision);
         await _outputGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
@@ -481,9 +518,14 @@ public sealed class NativeAudioEngine : IAudioEngine, IWmaAudioEngine
         if (IsNativeActiveForCurrentTrack &&
             TfAudioNative.tf_audio_desktop_read_clock_snapshot(_nativeHandle!, out var snap) == TfNativeStatus.Ok)
         {
-            if (ReachedEnd(snap))
+            if (snap.SourceFlags == AudioSourceFlags.None && ReachedEnd(snap))
             {
-                ThreadPool.QueueUserWorkItem(_ => TrackEnded?.Invoke(this, EventArgs.Empty));
+                var generation = Volatile.Read(ref _loadGeneration);
+                ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    if (generation == Volatile.Read(ref _loadGeneration) && IsNativeActiveForCurrentTrack)
+                        TrackEnded?.Invoke(this, EventArgs.Empty);
+                });
             }
             return snap;
         }

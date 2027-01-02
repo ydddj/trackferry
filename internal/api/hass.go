@@ -305,6 +305,7 @@ func (s *Server) haSearch(w http.ResponseWriter, r *http.Request) {
 
 // haPlay plays a row of the library (id), what a sentence asks for (text), or an address (url).
 func (s *Server) haPlay(w http.ResponseWriter, r *http.Request) {
+	r = r.WithContext(takeover.PlaybackRequest(r.Context()))
 	var req struct {
 		ID    string `json:"id"`
 		Text  string `json:"text"`
@@ -523,7 +524,7 @@ func (s *Server) haSay(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
-	if err := s.Engine.Say(ctx, d.DeviceID, func() string { return text }); err != nil {
+	if err := s.Engine.SayText(ctx, d.DeviceID, text); err != nil {
 		s.Log.Warn("智能家居　没念出来", "音箱", firstNonEmpty(d.Alias, d.Name), "原因", takeover.Describe(err))
 		writeError(w, http.StatusBadGateway, "not_done", takeover.Describe(err))
 		return

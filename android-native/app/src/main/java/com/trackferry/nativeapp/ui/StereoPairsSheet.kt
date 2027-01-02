@@ -83,6 +83,7 @@ internal data class StereoTestRunState(
     val outcome: String, // "running" | "confirmed" | "fetched" | "dispatched" | "failed" | "cancelled"
     val detail: String = "",
     val steps: List<String> = emptyList(),
+    val device: String = "", val diagnosis: String? = null,
 )
 
 internal val STEREO_ROUTE_OPTIONS = listOf(
@@ -170,7 +171,7 @@ internal fun parseStereoTestRunJson(o: JSONObject): StereoTestRunState {
         id = o.optLong("id", 0L),
         outcome = o.optString("outcome", "running"),
         detail = o.optString("detail"),
-        steps = steps,
+        steps = steps, device = o.optString("device_id"), diagnosis = o.optJSONObject("diagnosis")?.toString(),
     )
 }
 
@@ -776,7 +777,7 @@ internal fun StereoLabDialog(
                             .padding(DesignTokens.Layout.spaceXlDp),
                     ) {
                         Text(
-                            text = "尚未配置取歌地址：请先在「设置 → 取歌地址」确认局域网地址后再试听。",
+                            text = "尚未配置取歌地址：请先在「设置 → 小爱音箱 → 音箱取歌地址」确认局域网地址后再试听。",
                             color = palette.bad,
                             fontSize = DesignTokens.TypeSize.caption,
                         )

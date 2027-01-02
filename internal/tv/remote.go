@@ -1,11 +1,14 @@
 package tv
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"strconv"
 	"sync"
 	"time"
 
+	"trackferry/internal/diagnosis"
 	"trackferry/internal/listrules"
 )
 
@@ -15,6 +18,35 @@ type Ref struct {
 	Online string `json:"online,omitempty"`
 	Title  string `json:"title,omitempty"`
 	Artist string `json:"artist,omitempty"`
+}
+
+// Refs 在解码时就限制条数，避免大量空对象在检查长度前占满内存。
+// 服务端自己维护的投屏队列不经过这个解码入口。
+type Refs []Ref
+
+func (refs *Refs) UnmarshalJSON(data []byte) error {
+	if bytes.Equal(data, []byte("null")) {
+		*refs = nil
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if start, err := dec.Token(); err != nil || start != json.Delim('[') {
+		return errors.New("队列格式无效")
+	}
+	rows := Refs{}
+	for dec.More() {
+		if len(rows) >= MaxQueue {
+			return errors.New("队列过长")
+		}
+		var row Ref
+		if err := dec.Decode(&row); err != nil {
+			return err
+		}
+		rows = append(rows, row)
+	}
+	*refs = rows
+	return nil
 }
 
 type Playback struct {
@@ -30,7 +62,7 @@ type Playback struct {
 	Seekable   bool   `json:"seekable"`
 	Volume     *int   `json:"volume,omitempty"`
 	At         int64  `json:"at_ms"`
-	Queue      []Ref  `json:"queue,omitempty"`
+	Queue      Refs   `json:"queue,omitempty"`
 	Drift      *bool  `json:"drift,omitempty"`
 	List       string `json:"list,omitempty"`
 	PlaylistID string `json:"playlist_id,omitempty"`
@@ -38,9 +70,12 @@ type Playback struct {
 }
 
 type Command struct {
+	// 撤回已确认的接力。条目归属只由电视核对。
+	UndoLoad   string `json:"-"`
 	ID         string `json:"id"`
 	Action     string `json:"action"`
-	Items      []Ref  `json:"items,omitempty"`
+	Items      Refs   `json:"items,omitempty"`
+	Total      int    `json:"total,omitempty"` // 超过电视容量时，裁剪前的可播首数
 	Index      int    `json:"index,omitempty"`
 	Position   int64  `json:"position_ms,omitempty"`
 	Mode       string `json:"mode,omitempty"`
@@ -56,9 +91,10 @@ type Command struct {
 }
 
 type Result struct {
-	ID      string `json:"id"`
-	State   string `json:"state"`
-	Message string `json:"message,omitempty"`
+	Diagnosis *diagnosis.Report `json:"diagnosis,omitempty"`
+	ID        string            `json:"id"`
+	State     string            `json:"state"`
+	Message   string            `json:"message,omitempty"`
 }
 
 type Heartbeat struct {
@@ -126,7 +162,7 @@ func NewRemote() *Remote {
 
 func (r *Remote) expire(d *remoteDevice) {
 	if d.pending != nil && d.pending.Expires <= r.now().UnixMilli() {
-		d.finish(Result{d.pending.ID, "failed", "电视没有及时确认"})
+		d.finish(Result{ID: d.pending.ID, State: "failed", Message: "电视没有及时确认"})
 	}
 }
 
@@ -147,7 +183,7 @@ func (r *Remote) Sync(id string, h Heartbeat) Update {
 		copy(d.previous[1:], d.previous[:])
 		d.previous[0] = d.epoch
 		if d.pending != nil {
-			d.finish(Result{d.pending.ID, "failed", "电视已重新连接，请重试"})
+			d.finish(Result{ID: d.pending.ID, State: "failed", Message: "电视已重新连接，请重试"})
 		}
 		d.epoch, d.sequence, d.pending, d.playback = h.Epoch, 0, nil, Playback{}
 	}
@@ -197,6 +233,14 @@ func (r *Remote) Submit(id string, c Command) (Result, error) {
 	}
 	if c.Revision != "" && c.Revision != d.playback.Revision || c.Entry != "" && c.Entry != d.playback.Entry {
 		return Result{}, ErrMoved
+	}
+	if c.UndoLoad != "" {
+		last := d.results[(d.nextResult+len(d.results)-1)%len(d.results)]
+		if c.Action != "pause" || d.pending != nil || last.ID != c.UndoLoad || last.State != "done" {
+			return Result{}, ErrMoved
+		}
+		// 旧电视只认 nas/... 条目，收到这个条件会拒绝暂停；新电视按本机确认的加载核对。
+		c.Entry = "load:" + c.UndoLoad
 	}
 	r.next++
 	c.ID, c.Expires = strconv.FormatInt(r.next, 36), r.now().Add(CommandFor).UnixMilli()

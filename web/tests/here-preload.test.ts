@@ -41,9 +41,9 @@ class FakeAudio extends EventTarget {
   plays = 0;
   error: { code: number } | null = null;
   setAttribute() {}
-  removeAttribute() { this.src = ''; }
+  removeAttribute() { this.path = ''; }
   canPlayType(type: string) { return type === wmaType ? wmaSupport : type === 'audio/mpeg' ? 'probably' : ''; }
-  load() { this.currentTime = 0; this.error = null; this.plays = 0; }
+  load() { this.currentTime = 0; this.error = null; }
   pause() { this.paused = true; }
   async play() { this.plays++; this.paused = false; this.emit('play'); }
   emit(name: string) { this.dispatchEvent(new Event(name)); }
@@ -56,7 +56,7 @@ Object.defineProperties(globalThis, {
   localStorage: { value: storage(), configurable: true }, sessionStorage: { value: storage(), configurable: true },
 });
 Object.assign(globalThis, {
-  window: Object.assign(page, { GestureEvent: class {} }), BroadcastChannel: undefined,
+  window: Object.assign(page, { setTimeout, GestureEvent: class {} }), BroadcastChannel: undefined,
   indexedDB: { open: () => idbResult({ transaction: () => ({ objectStore: () => playerStore }) }) },
   addEventListener: page.addEventListener.bind(page), dispatchEvent: page.dispatchEvent.bind(page),
   document: Object.assign(new EventTarget(), { body: { appendChild(a: FakeAudio) { audio = a; } } }),
@@ -68,11 +68,15 @@ const src = new URL('../src/', import.meta.url).href;
 const resolver = registerHooks({ resolve(name, ctx, next) {
   return next(ctx.parentURL?.startsWith(src) && name.startsWith('.') && !name.endsWith('.ts') ? name + '.ts' : name, ctx);
 } });
-const { bindPlayer, cachedOriginal, clearPreload, here, hereNow, hereSong, invalidatePreloadOwner, playingWMA, playSongsHere, preloadNow, setPreload } = await import('../src/here.ts');
+const { bindPlayer, sleepAfter, cachedOriginal, clearPreload, here, hereNow, hereSong, invalidatePreloadOwner, listHere, playingWMA, playSongsHere, preloadNow, setPreload } = await import('../src/here.ts');
 const { api } = await import('../src/api.ts');
+const { changed } = await import('../src/experience.ts');
+// 正式网页统一由 App 重新确认登录，再把账号和模式交回播放器。
+page.addEventListener(changed, () => { void api.session().then(bindPlayer).catch(() => {}); });
 const { currentPick, HERE, lookAt, syncTarget } = await import('../src/ear.ts');
 const { cancelRemotePlay, playOn } = await import('../src/playback.ts');
-const { give, take } = await import('../src/handoff.ts');
+const { give, take, HandoffWarning } = await import('../src/handoff.ts');
+const { setTook, tookNote } = await import('../src/took.ts');
 resolver.deregister();
 
 const session = { authenticated: true, server_id: 'demo', user: { id: 1 } } as Session;
@@ -87,6 +91,7 @@ let settings: object;
 let nas: NAS;
 
 beforeEach(async (t) => {
+  if (audio) audio.plays = 0; // load() 会用于主动释放断流，不能抹掉本次测试的播放次数
   nas = new NAS();
   t.mock.method(api, 'playSession', nas.ask);
   settings = {};
@@ -552,6 +557,82 @@ test('交接失败后原来的完整音频仍在，本机不必联网等确认',
   assert.equal(requests.length, 1);
 });
 
+test('读完本机快照后重新点了同一首，旧快照也不能再发到目标', async (t) => {
+  await play();
+  const start = t.mock.method(api, 'speakerReceive', async () => ({ confirmed: true, run_id: 31 }));
+  const taken = await take(HERE);
+  here.jump(hereSong(hereNow())!.key);
+  audio.ready();
+  await assert.rejects(give(taken, 'demo', new AbortController().signal));
+  assert.equal(start.mock.callCount(), 0);
+  assert.equal(audio.paused, false);
+});
+
+test('接力等音箱确认时本机切歌，撤回原播放编号，保留新歌', async (t) => {
+  await play();
+  const receipt = Promise.withResolvers<{ confirmed: true; run_id: number }>();
+  t.mock.method(api, 'speakerReceive', () => receipt.promise);
+  const pause = t.mock.method(api, 'speakerHandoffPause', async () => {});
+  const moving = give(await take(HERE), 'demo', new AbortController().signal);
+  here.next();
+  audio.ready();
+  receipt.resolve({ confirmed: true, run_id: 73 });
+  await assert.rejects(moving);
+  assert.deepEqual(pause.mock.calls.map(({ arguments: args }) => args.slice(0, 2)), [['demo', 73]]);
+  assert.equal(hereSong(hereNow())?.track_id, 2);
+  assert.equal(audio.paused, false);
+});
+
+test('音箱确认接力只暂停原来的本机播放，切换成功后关面板不会撤回', async (t) => {
+  await play();
+  const job = new AbortController();
+  const receipt = Promise.withResolvers<{ confirmed: true; run_id: number }>();
+  t.mock.method(api, 'speakerReceive', () => receipt.promise);
+  const pause = t.mock.method(api, 'speakerHandoffPause', async () => {});
+  const moving = give(await take(HERE), 'demo', job.signal);
+  assert.equal(audio.paused, false);
+  receipt.resolve({ confirmed: true, run_id: 73 });
+  await moving;
+  job.abort();
+  await settle();
+  assert.equal(audio.paused, true);
+  assert.equal(pause.mock.callCount(), 0);
+});
+
+test('音箱现转超过 26 秒，本机继续放，迟到的开播只按原编号撤回且不覆盖新提示', async (t) => {
+  await play();
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const converted = Promise.withResolvers<Response>();
+  const sent: { path: string; body: unknown; signal?: AbortSignal | null }[] = [];
+  t.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
+    sent.push({ path, body: JSON.parse(String(init.body)), signal: init.signal });
+    if (path === '/api/devices/demo/handoff') return converted.promise;
+    return new Response(null, { status: 204 });
+  });
+  let timedOut = false;
+  const moving = assert.rejects(give(await take(HERE), 'demo', new AbortController().signal),
+    HandoffWarning).then(() => { timedOut = true; });
+  t.mock.timers.tick(25_999);
+  await settle();
+  assert.equal(timedOut, false);
+  t.mock.timers.tick(1);
+  await settle();
+  assert.equal(timedOut, true);
+  assert.equal(sent.length, 1);
+  assert.ok(!sent[0].signal?.aborted && !audio.paused);
+  setTook('乙', 1);
+  const newer = tookNote();
+  audio.tick(31);
+  converted.resolve(Response.json({ confirmed: true, run_id: 92, took: '甲', skipped: 2 }));
+  await moving;
+  await settle();
+  assert.deepEqual(sent.slice(1).map(({ path, body }) => [path, body]), [['/api/devices/demo/handoff/pause', { run_id: 92 }]]);
+  assert.equal(tookNote(), newer);
+  assert.ok(hereNow().on && !audio.paused);
+  assert.equal(hereSong(hereNow())?.track_id, 1);
+  setTook();
+});
+
 test('两次主动取消发送不耗尽预取机会，迟到的回执不能暂停本机', async (t) => {
   await play();
   const sent = Promise.withResolvers<{ took: string }>();
@@ -592,6 +673,29 @@ test('账号变化先撤销待播，确认仍是本人可恢复，换人连正�
   assert.equal(audio.src, '');
   assert.equal(preloadNow().current, 0);
   assert.equal(hereSong(hereNow()), null);
+});
+
+test('在线预取交给播放器后，从出声起定期报真实位置', async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  await play('demo:2');
+  await progress();
+  here.next();
+  await settle();
+  const start = nas.sent.length;
+  audio.ready();
+  await settle();
+  for (let i = 1; i <= 4; i++) {
+    now += 5100;
+    audio.tick(i * 5.1);
+    await settle();
+  }
+  const positions = nas.sent.slice(start).flatMap(({ body }) => body?.ops ?? [])
+    .filter((op) => op.op === 'at' && !op.paused && op.slot === 1)
+    .map((op) => op.position_ms);
+  assert.equal(positions[0], 0);
+  assert.equal(positions.at(-1), 20400);
+  assert.ok(positions.some((ms) => ms > 0 && ms < 20000));
 });
 
 test('预取不记播放，命中在线原版本时不沿用旧代放音源，解码回退后恢复普通取流', async () => {
@@ -681,4 +785,549 @@ test('未知网络和刚定位时不预热，允许后只按正式播放的索�
     assert.equal(headers.get('Range'), 'bytes=0-' + (64 * MB - 1));
     assert.equal(headers.get('X-TrackFerry-Preload'), 'demo:1');
   }
+});
+
+test('Opus 原件按解码能力请求，预加载同档，解码失败按原进度改取兼容副本', async (t) => {
+  t.mock.method(FakeAudio.prototype, 'canPlayType', (type: string) => type.includes('opus') || type === 'audio/mpeg' ? 'probably' : '');
+  t.mock.method(api, 'tech', async () => ({ ...wmaTech, format: 'opus', compatibility: true }));
+  await play();
+  assert.match(audio.src, /originals=opus/);
+  await progress();
+  assert.match(requests[0].path, /originals=opus/);
+  respond = () => complete('audio/ogg');
+  audio.tick(48);
+  audio.fail(3);
+  await settle();
+  assert.doesNotMatch(audio.src, /originals=/);
+  assert.equal(hereNow().at, 48000);
+  assert.equal(hereSong(hereNow())?.track_id, 1);
+});
+
+test('投屏首行点选带零下标，整夹从头放不指定首曲', async (t) => {
+  let sent = '';
+  let body: Record<string, unknown> = {};
+  t.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
+    sent = path;
+    body = JSON.parse(String(init.body));
+    return Response.json({ error: 'cannot_push', message: '当前不能推送' }, { status: 409 });
+  });
+  const songs = [1, 2].map((id) => ({ id, title: String(id), artist: '甲', duration_ms: 90000 }));
+  await assert.rejects(playOn('tv:dlna-demo', { rows: { list: '搜索', songs }, start: 0 }));
+  assert.equal(body.index, 0);
+  assert.equal(new URL(sent, 'http://localhost').search, '');
+  await assert.rejects(playOn('tv:dlna-demo', { collection: { source: 'folder', id: 'songs', from_start: true } }));
+  assert.equal(body.from_start, true);
+  assert.equal(body.track_id, undefined);
+  assert.equal(body.ref, undefined);
+});
+
+function interrupt(event = 'error') {
+  audio.tick(23);
+  network.onLine = false;
+  page.dispatchEvent(new Event('offline'));
+  if (event === 'error') audio.fail(2);
+  else audio.emit(event);
+}
+async function reconnect(who: Session | null = session) {
+  network.onLine = true;
+  page.dispatchEvent(new Event('online'));
+  await bindPlayer(who); // App 收到 online 后重读登录
+}
+function playable() {
+  audio.emit('loadedmetadata');
+  audio.emit('canplay');
+  audio.emit('seeked');
+}
+
+test('离线耗尽缓冲后核对登录，两次断流各定位一次，不重复记历史', async (t) => {
+  await bindPlayer(listenSession);
+  const history = t.mock.method(playerStore, 'put');
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: Date.now() });
+  await play();
+  const reload = t.mock.setter(audio, 'src');
+  interrupt('waiting');
+  t.mock.timers.tick(6000);
+  assert.ok(audio.paused);
+  assert.equal(hereNow().at, 23000);
+  await reconnect(listenSession);
+  await reconnect(listenSession);
+  assert.equal(audio.plays, 1);
+  playable();
+  audio.emit('playing');
+  audio.emit('canplay');
+  assert.equal(audio.currentTime, 23);
+  assert.equal(audio.plays, 2);
+  assert.equal(history.mock.callCount(), 1);
+  interrupt();
+  await reconnect(listenSession);
+  assert.equal(reload.mock.callCount(), 2);
+  assert.equal(audio.plays, 2);
+  playable();
+  audio.emit('playing');
+  await settle();
+  assert.deepEqual([audio.currentTime, audio.plays, history.mock.callCount()], [23, 3, 1]);
+  assert.equal(requests.length, 0);
+  assert.equal(hereNow().on, true);
+});
+
+test('网络错误不跳歌，收到重复联网和重复媒体事件只从断点播一次', async () => {
+  await play();
+  interrupt();
+  audio.emit('ended');
+  await reconnect();
+  await reconnect();
+  playable();
+  audio.emit('playing');
+  assert.deepEqual([audio.plays, audio.currentTime, hereSong(hereNow())?.track_id, hereNow().on], [2, 23, 1, true]);
+});
+
+for (const [name, action] of [
+  ['暂停', () => here.toggle()],
+  ['停止', () => here.stop()],
+  ['下一首', () => here.next()],
+  ['设备换走再换回', () => { lookAt('tv:demo'); lookAt(HERE); }],
+  ['接力', async () => { const old = await take(HERE); await old.release(); }],
+  ['另一页接手', () => localStorage.setItem('trackferry.play.tab', 'other')],
+  ['登录失效', () => bindPlayer(null)],
+  ['睡眠定时到点', async () => { sleepAfter(0.0001); await new Promise(r => setTimeout(r, 20)); }],
+  ['暂停后同时手动继续', () => { here.toggle(); here.toggle(); }],
+] as const) {
+  test(`断流后${name}，联网不能再开播`, async (t) => {
+    await play();
+    interrupt();
+    assert.ok(hereNow().reconnecting);
+    await action();
+    const reload = t.mock.setter(audio, 'src'), calls = audio.plays;
+    await reconnect(name === '登录失效' ? null : session);
+    playable();
+    assert.equal(audio.plays, calls);
+    assert.equal(reload.mock.callCount(), 0);
+    assert.ok(!hereNow().reconnecting);
+  });
+}
+
+for (const failure of ['超时', '重试中再断直到超时', '自动播放受限', '定位不到', '回退到零', '取流失败', '就绪前暂停']) {
+  test(`续播时${failure}，保留原断点等手动继续`, async (t) => {
+    await play();
+    interrupt();
+    await reconnect();
+    const now = Date.now();
+    if (failure === '超时') t.mock.method(Date, 'now', () => now + 60_000);
+    if (failure === '重试中再断直到超时') {
+      let elapsed = 55_000;
+      t.mock.method(Date, 'now', () => now + elapsed);
+      audio.fail(2);
+      await reconnect();
+      elapsed = 60_000; // 再次取流还没定位成功，不能重新算一分钟
+    }
+    if (failure === '自动播放受限') t.mock.method(audio, 'play', async () => { throw new DOMException('', 'NotAllowedError'); });
+    if (failure === '定位不到') audio.seekable = { ...audio.buffered, length: 0 };
+    if (failure === '回退到零') { audio.emit('loadedmetadata'); audio.currentTime = 0; }
+    if (failure === '取流失败') {
+      // 单次取流失败保留本次意图，达到重试上限后停在原处。
+      for (let n = 0; n < 3; n++) {
+        assert.ok(hereNow().reconnecting);
+        audio.fail(4);
+        await reconnect();
+      }
+    }
+    if (failure === '就绪前暂停') here.toggle();
+    playable();
+    await settle();
+    await reconnect();
+    assert.deepEqual([audio.plays, hereNow().on, hereNow().at, hereSong(hereNow())?.track_id], [1, false, 23000, 1]);
+    assert.equal(requests.length, 0);
+    audio.seekable = audio.buffered;
+  });
+}
+
+test('缓冲耗尽后仍能手动切到预加载好的下一首，联网不再换回原曲', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: Date.now() });
+  await play();
+  await progress();
+  assert.equal(preloadNow().ready, true);
+  network.onLine = false;
+  page.dispatchEvent(new Event('offline'));
+  audio.emit('waiting');
+  t.mock.timers.tick(6000);
+  here.next();
+  assert.match(audio.src, /^blob:/);
+  audio.ready();
+  await reconnect();
+  assert.equal(hereSong(hereNow())?.track_id, 2);
+  assert.equal(audio.plays, 2);
+});
+
+test('仅断网有缓冲不动音频，缓冲用完前换过输出也不自动接', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: Date.now() });
+  await play();
+  interrupt('stalled');
+  assert.equal(audio.paused, false);
+  assert.ok(!hereNow().reconnecting);
+  lookAt('tv:demo');
+  lookAt(HERE);
+  audio.tick(27);
+  audio.emit('waiting');
+  t.mock.timers.tick(6000);
+  await reconnect();
+  playable();
+  assert.deepEqual([audio.plays, hereNow().on, hereNow().at], [1, false, 27000]);
+});
+
+test('拖动中断网，过夜才收到定位和开播事件也停在拖到的位置', async (t) => {
+  await play();
+  audio.tick(17);
+  here.seek(43000);
+  network.onLine = false;
+  page.dispatchEvent(new Event('offline'));
+  audio.emit('waiting');
+  await settle();
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now + 10 * 3600_000);
+  document.dispatchEvent(new Event('visibilitychange'));
+  await reconnect();
+  playable();
+  audio.emit('playing');
+  assert.deepEqual([audio.paused, audio.plays, hereNow().on, hereNow().at], [true, 1, false, 43000]);
+  assert.equal(JSON.parse(sessionStorage.getItem('trackferry.play')!).at, 43000);
+});
+
+test('误报离线但局域网能通，慢缓冲不暂停、不重取、不修改播放位置', async (t) => {
+  await play();
+  const checks = t.mock.method(api, 'session', async () => session);
+  const reload = t.mock.setter(audio, 'src');
+  interrupt('waiting');
+  await settle();
+  assert.deepEqual([audio.paused, !!hereNow().reconnecting, checks.mock.callCount()], [false, false, 0]);
+  audio.tick(23.5);
+  audio.emit('playing');
+  await reconnect();
+  assert.deepEqual([audio.plays, audio.currentTime, reload.mock.callCount()], [1, 23.5, 0]);
+});
+
+test('网络错误先于离线通知，恢复后仍从原处放', async () => {
+  await play();
+  audio.tick(19);
+  audio.fail(2);
+  await settle();
+  network.onLine = false;
+  page.dispatchEvent(new Event('offline'));
+  await reconnect();
+  playable();
+  audio.emit('playing');
+  assert.deepEqual([audio.plays, audio.currentTime, hereNow().on], [2, 19, true]);
+});
+
+test('切 Wi-Fi 时始终在线，首次登录检查失败仍能再试，刚接上又断也可继续', async (t) => {
+  await play();
+  const reload = t.mock.setter(audio, 'src');
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: Date.now() });
+  let available = false;
+  const checks = t.mock.method(api, 'session', async () => {
+    if (!available) throw new Error('暂时连不上');
+    return session;
+  });
+  audio.tick(21);
+  audio.fail(2);
+  await settle();
+  t.mock.timers.tick(5000);
+  await settle();
+  assert.ok(checks.mock.callCount() >= 1);
+  assert.equal(reload.mock.callCount(), 0);
+  available = true;
+  for (const at of [21, 22]) {
+    if (at === 22) { audio.tick(22); audio.fail(2); }
+    t.mock.timers.tick(5000);
+    await settle();
+    playable();
+    audio.emit('playing');
+    assert.deepEqual([audio.currentTime, audio.plays, hereNow().on], [at, at - 19, true]);
+  }
+  assert.deepEqual([reload.mock.callCount(), network.onLine], [2, true]);
+});
+
+test('登录检查的迟到答复不能越过一分钟，也不能在取消后取流', async (t) => {
+  await play();
+  const login = Promise.withResolvers<Session>();
+  t.mock.method(api, 'session', () => login.promise);
+  const reload = t.mock.setter(audio, 'src');
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: Date.now() });
+  audio.tick(32);
+  audio.fail(2);
+  t.mock.timers.tick(3500);
+  t.mock.timers.setTime(Date.now() + 60_000); // 系统挂起，定时器暂时没有机会运行
+  login.resolve(session);
+  await settle();
+  assert.deepEqual([audio.paused, audio.plays, reload.mock.callCount(), hereNow().at, hereNow().on], [true, 1, 0, 32000, false]);
+});
+
+test('一分钟内反复断流，最多自动重取三次，手动继续仍用最后断点', async (t) => {
+  await play();
+  const reload = t.mock.setter(audio, 'src');
+  for (let n = 1; n <= 4; n++) {
+    audio.tick(15 + n);
+    audio.fail(2);
+    await reconnect();
+    playable();
+    audio.emit('playing');
+  }
+  assert.deepEqual([reload.mock.callCount(), audio.plays, hereNow().on, hereNow().at], [3, 4, false, 19000]);
+  here.toggle();
+  playable();
+  assert.deepEqual([audio.currentTime, audio.plays], [19, 5]);
+});
+
+for (const action of ['另一页接手', '存储通知还没到', '暂停时定时到点', '合盖期间定时到点', '用户暂停', '切歌', '换输出再换回']) {
+  test('搜索跳转等窗口时' + action + '，迟到窗口不能开播或抢回存盘权', async (t) => {
+    nas.library = 1000;
+    await listHere({ source: 'library' }, { start: 1 });
+    audio.ready();
+    if (action.includes('定时')) here.toggle();
+    await settle();
+    const signal = new AbortController().signal;
+    const r = (await here.find('歌999', signal))!;
+    const hold = Promise.withResolvers<void>();
+    nas.hold = hold.promise;
+    const work = here.jumpFound(r.songs[0], r.version, signal);
+    if (action === '另一页接手' || action === '存储通知还没到') localStorage.setItem('trackferry.play.tab', 'other');
+    if (action === '另一页接手') {
+      page.dispatchEvent(Object.assign(new Event('storage'), { key: 'trackferry.play.tab', newValue: 'other' }));
+      localStorage.removeItem('trackferry.play.tab');
+    }
+    if (action === '换输出再换回') { lookAt('tv:demo'); lookAt(HERE); }
+    if (action === '暂停时定时到点') { sleepAfter(0.0001); await new Promise(r => setTimeout(r, 20)); }
+    if (action === '合盖期间定时到点') {
+      sleepAfter(1);
+      const now = Date.now();
+      t.mock.method(Date, 'now', () => now + 60_000);
+    }
+    if (action === '用户暂停') here.toggle();
+    if (action === '切歌') here.next();
+    const before = [audio.plays, hereSong(hereNow())?.track_id, localStorage.getItem('trackferry.play.tab')];
+    hold.resolve();
+    await work;
+    await settle();
+    assert.deepEqual([audio.plays, hereSong(hereNow())?.track_id, localStorage.getItem('trackferry.play.tab')], before);
+  });
+}
+
+test('首包未到就拖动，断网过期后不能从头响起来，继续时仍定位到目标', async (t) => {
+  playSongsHere('虚构列表', [{ key: 't1', track_id: 1, title: '第一首', artist: '甲', duration_ms: 90000 }]);
+  await settle();
+  audio.seekable = { ...audio.buffered, length: 0 };
+  try {
+    here.seek(38000);
+    audio.emit('waiting');
+    network.onLine = false;
+    page.dispatchEvent(new Event('offline'));
+    await settle();
+    const now = Date.now();
+    t.mock.method(Date, 'now', () => now + 60_000);
+    document.dispatchEvent(new Event('visibilitychange'));
+    await reconnect();
+    audio.seekable = audio.buffered;
+    playable();
+    audio.emit('playing');
+    assert.deepEqual([audio.paused, hereNow().on, hereNow().at], [true, false, 38000]);
+    here.toggle();
+    playable();
+    assert.deepEqual([audio.currentTime, audio.plays], [38, 2]);
+  } finally { audio.seekable = audio.buffered; }
+});
+
+test('换版时网络出错仍从原版原位置播放，不能重试坏版本', async () => {
+  const before = await swapLibraryVersion(false);
+  audio.fail(2);
+  await settle();
+  assert.equal(hereSong(hereNow())?.track_id, before?.track_id);
+  assert.deepEqual([hereNow().at, !!hereNow().reconnecting, nas.playing()], [17000, false, 1]);
+});
+
+test('断流等待时换音质按新码率从断点手动重载，不再从旧地址重试', async () => {
+  await play();
+  interrupt();
+  here.quality(128);
+  await reconnect();
+  assert.match(audio.src, /kbps=128/);
+  playable();
+  assert.deepEqual([audio.currentTime, !!hereNow().reconnecting, audio.plays], [23, false, 2]);
+});
+
+test('断流等待时拖动保留新位置，原流不能在稍后复活', async () => {
+  await play();
+  interrupt();
+  here.seek(35000);
+  await reconnect();
+  assert.deepEqual([audio.src, hereNow().on, hereNow().at], ['', false, 35000]);
+  here.toggle();
+  playable();
+  assert.equal(audio.currentTime, 35);
+});
+
+test('长音频第 5 分钟续播成功，第 30 分钟再断流有新的一分钟和三次机会', async (t) => {
+  playSongsHere('有声书', [{ key: 't1', track_id: 1, title: '第一章', artist: '甲', duration_ms: 3600000 }]);
+  await settle();
+  const duration = audio.duration;
+  t.after(() => { audio.duration = duration; });
+  audio.duration = 3600;
+  audio.ready();
+  const start = Date.now();
+  let time = start;
+  t.mock.method(Date, 'now', () => time);
+  for (const at of [300, 1800, 1801, 1802]) {
+    time = start + at * 1000;
+    audio.tick(at);
+    audio.fail(2);
+    await reconnect();
+    playable();
+    audio.emit('playing');
+    assert.deepEqual([hereNow().on, audio.currentTime], [true, at]);
+  }
+  assert.equal(audio.plays, 5);
+});
+
+test('短时间内第二次断流仍用第一次的截止点', async (t) => {
+  await play();
+  const now = Date.now();
+  let time = now;
+  t.mock.method(Date, 'now', () => time);
+  interrupt();
+  time += 50000;
+  await reconnect();
+  playable();
+  audio.emit('playing');
+  audio.tick(24);
+  audio.fail(2);
+  time += 10000;
+  await reconnect();
+  playable();
+  assert.deepEqual([audio.plays, hereNow().on, hereNow().at], [2, false, 24000]);
+});
+
+test('定位处缓冲还在增长，即使后面另有一段缓存也不算断流', async (t) => {
+  await play();
+  const original = audio.buffered;
+  let end = 30;
+  const ranges = { length: 2, start: (i: number) => i ? 70 : 0, end: (i: number) => i ? 90 : end };
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: Date.now() });
+  try {
+    Object.assign(audio, { buffered: ranges });
+    audio.tick(30);
+    audio.emit('waiting');
+    for (let i = 0; i < 4; i++) {
+      end += 0.5;
+      audio.emit('progress');
+      t.mock.timers.tick(3000);
+    }
+    assert.deepEqual([audio.paused, audio.plays, !!hereNow().reconnecting], [false, 1, false]);
+  } finally { audio.buffered = original; }
+});
+
+test('等待时合盖，醒来先收到网络错误也不能把一分钟重新起算', async (t) => {
+  await play();
+  audio.tick(27);
+  audio.emit('waiting');
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now + 70000);
+  audio.fail(2);
+  await reconnect();
+  playable();
+  assert.deepEqual([audio.plays, hereNow().on, hereNow().at], [1, false, 27000]);
+});
+
+for (const origin of ['兼容回退', '断点续播']) {
+  test(`${origin}在等转码首包时，六秒计时不能反复换流`, async (t) => {
+    t.mock.method(FakeAudio.prototype, 'canPlayType', (type: string) => type.includes('opus') || type === 'audio/mpeg' ? 'probably' : '');
+    t.mock.method(api, 'tech', async () => ({ ...wmaTech, format: 'opus', compatibility: true }));
+    const login = t.mock.method(api, 'session', async () => session);
+    t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: Date.now() });
+    await play();
+    audio.tick(24);
+    const ranges = audio.buffered;
+    try {
+      audio.readyState = 0;
+      audio.buffered = audio.seekable = { ...ranges, length: 0 };
+      if (origin === '兼容回退') {
+        respond = () => complete('audio/ogg');
+        audio.fail(3);
+        await settle();
+        assert.doesNotMatch(audio.src, /originals=/);
+        audio.emit('waiting');
+      } else {
+        audio.fail(2);
+        await reconnect();
+      }
+      const path = audio.src;
+      assert.match(path, /track=1/);
+      const reload = t.mock.setter(audio, 'src');
+      for (let n = 0; n < 4; n++) {
+        t.mock.timers.tick(6000);
+        await settle();
+        assert.equal(audio.src, path);
+      }
+      assert.equal(reload.mock.callCount(), 0);
+      assert.equal(login.mock.callCount(), 0);
+      audio.readyState = 4;
+      audio.buffered = audio.seekable = ranges;
+      playable();
+      audio.emit('playing');
+      assert.deepEqual([audio.currentTime, hereNow().on, !!hereNow().reconnecting], [24, true, false]);
+    } finally {
+      audio.readyState = 4;
+      audio.buffered = audio.seekable = ranges;
+    }
+  });
+}
+
+test('断流重连的 Opus 原件解码失败仍可在断点换一次兼容版', async (t) => {
+  t.mock.method(FakeAudio.prototype, 'canPlayType', (type: string) => type.includes('opus') || type === 'audio/mpeg' ? 'probably' : '');
+  t.mock.method(api, 'tech', async () => ({ ...wmaTech, format: 'opus', compatibility: true }));
+  await play();
+  interrupt();
+  await reconnect();
+  assert.match(audio.src, /originals=opus/);
+  respond = () => complete('audio/ogg');
+  audio.fail(3);
+  await settle();
+  assert.match(audio.src, /track=1/);
+  assert.doesNotMatch(audio.src, /originals=/);
+  playable();
+  audio.emit('playing');
+  assert.deepEqual([audio.plays, audio.currentTime, hereSong(hereNow())?.track_id], [2, 23, 1]);
+});
+
+test('重连核对原件期间的登录回包和暂停不会启动第二条流', async (t) => {
+  t.mock.method(FakeAudio.prototype, 'canPlayType', (type: string) => type.includes('opus') ? 'probably' : '');
+  const pending = Promise.withResolvers<Response>();
+  respond = () => pending.promise;
+  await play();
+  interrupt();
+  await reconnect();
+  const reload = t.mock.setter(audio, 'src');
+  audio.fail(3);
+  await reconnect();
+  here.toggle();
+  pending.resolve(complete('audio/ogg'));
+  await settle();
+  await reconnect();
+  assert.deepEqual([reload.mock.callCount(), audio.plays, hereNow().on, hereNow().at], [0, 1, false, 23000]);
+});
+
+test('重连未收到音频时，浏览器把 HTTP 失败报成不支持格式也不额外取流', async (t) => {
+  t.mock.method(FakeAudio.prototype, 'canPlayType', (type: string) => type.includes('opus') ? 'probably' : '');
+  respond = () => Response.json({ message: '暂时不能播放' }, { status: 502 });
+  await play();
+  interrupt();
+  const reload = t.mock.setter(audio, 'src');
+  try {
+    audio.readyState = 0;
+    for (let i = 0; i < 3; i++) {
+      await reconnect();
+      audio.fail(4);
+      await settle();
+    }
+    assert.equal(requests.length, 0);
+    assert.equal(reload.mock.callCount(), 3);
+    assert.deepEqual([hereNow().on, hereNow().at], [false, 23000]);
+  } finally { audio.readyState = 4; }
 });

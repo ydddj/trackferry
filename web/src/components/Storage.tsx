@@ -20,7 +20,7 @@ type Part = SpaceKind | 'songs' | 'saved';
 type Place = 'data' | 'cache';
 const placeName: Record<Place, string> = { data: '数据目录', cache: '缓存目录' };
 const parts: Record<Part, { name: string; what: string }> = {
-  songs: { name: '线上听过的歌', what: '音箱放满 20 秒的线上歌整首存一份，下次直接从这里放。关掉会清掉已存的' },
+  songs: { name: '线上听过的歌', what: '线上歌听满约 20 秒后，服务器会存下整首。下次优先从这里放。关闭会清空已存的歌。' },
   mp3: { name: '转码的文件', what: '无损歌转成的 MP3 / AAC，下次直接用；清掉只是要重新转' },
   covers: { name: '线上封面', what: '线上的歌、补全来的专辑封面图片，原图存一份，页面和音箱都从这里取' },
   thumbs: { name: '曲库小封面', what: '曲库页列表用的缩小图，从歌曲文件里的封面做出来；清掉后翻到时再做' },
@@ -36,7 +36,7 @@ const limits = [512, GB, 2 * GB, 4 * GB, 5 * GB, 10 * GB, 20 * GB, 50 * GB];
  * 除数据库外都是缓存，共用一个上限：超了先删最久没用的，不分是哪一种。
  * 最上面一条按种类分色的总量条；下面是两块盘各剩多少；再往下每种一行，能清的、能换位置的就地改。
  */
-export function StorageCard({ onLight }: { onLight: (l: Light) => void }) {
+export function StorageCard() {
   const [s, setS] = useState<StorageStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [sure, setSure] = useState<string | null>(null);
@@ -46,7 +46,6 @@ export function StorageCard({ onLight }: { onLight: (l: Light) => void }) {
   useEffect(() => { load(); api.acquire().then((o) => setSaved(o.status)).catch(() => {}); }, [load]);
   const songs = s?.songs ?? null;
   const light: Light | null = !s ? null : songs?.fallback ? 'warn' : 'ok';
-  useEffect(() => { if (light) onLight(light); }, [light, onLight]);
 
   const run = async (by: Promise<unknown>) => {
     setBusy(true);

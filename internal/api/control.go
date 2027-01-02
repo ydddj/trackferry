@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"time"
 
-	"trackferry/internal/home"
 	"trackferry/internal/store"
 	"trackferry/internal/takeover"
 	"trackferry/internal/xiaomi"
@@ -13,6 +12,7 @@ import (
 
 // control presses a speaker's buttons.
 func (s *Server) control(w http.ResponseWriter, r *http.Request) {
+	r = r.WithContext(takeover.PlaybackRequest(r.Context()))
 	var req struct {
 		Action string `json:"action"` // play | pause | stop | next | previous | mode | volume | wake | seek
 		Volume *int   `json:"volume"`
@@ -65,6 +65,10 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 	if !s.requireHomeControl(w, r) {
 		return
 	}
+	automatic := req.RunID != nil && (req.Action == takeover.ControlPlay || req.Action == takeover.ControlNext)
+	if automatic {
+		r = r.WithContext(takeover.MVReturn(r.Context(), *req.RunID))
+	}
 	switch req.Action {
 	case takeover.ControlVolume:
 		err = s.Engine.SetVolume(r.Context(), d.DeviceID, *req.Volume)
@@ -108,9 +112,24 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 		}
 	default:
 		if req.Action == takeover.ControlStop && s.Dispatcher != nil {
+			unlock, lockErr := s.Dispatcher.LockPlayback(r.Context(), d.DeviceID, nil)
+			if lockErr != nil {
+				writeError(w, http.StatusConflict, "moved", lockErr.Error())
+				return
+			}
 			s.Dispatcher.Halt(d.DeviceID)
+			unlock()
 		}
 		err = s.Engine.Press(r.Context(), d.DeviceID, req.Action)
+	}
+	if errors.Is(err, store.ErrSleepConflict) && automatic {
+		// The MV is done. Leaving a sleeping or replaced run alone is intentional.
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if errors.Is(err, store.ErrSleepConflict) {
+		writeError(w, http.StatusConflict, "moved", err.Error())
+		return
 	}
 	if err != nil {
 		s.Log.Warn("音箱　没有照做", "音箱", firstNonEmpty(d.Alias, d.Name), "操作", req.Action, "原因", takeover.Describe(err))
@@ -136,6 +155,7 @@ func (s *Server) controlState(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "device_off", "这台音箱没有接入")
 		return
 	}
+	started := time.Now()
 	p, err := s.Xiaomi.PlayStatus(r.Context(), d.DeviceID)
 	if err != nil {
 		s.Log.Warn("音箱　读不到状态", "音箱", firstNonEmpty(d.Alias, d.Name), "原因", takeover.Describe(err))
@@ -147,15 +167,9 @@ func (s *Server) controlState(w http.ResponseWriter, r *http.Request) {
 		Volume *int            `json:"volume"`
 		Mode   string          `json:"mode"`
 		Queue  *takeover.Queue `json:"queue"` // null: nothing to skip
-	}{State: home.Idle}
+	}{State: s.Home.PlayerState(d, p, s.Engine.Playing(d.DeviceID), started)}
 	if s.Dispatcher != nil {
 		out.Mode, out.Queue = s.Dispatcher.PlayMode(r.Context(), d.DeviceID), s.Dispatcher.Queue(d.DeviceID)
-	}
-	switch p.Status {
-	case xiaomi.PlayPlaying:
-		out.State = home.Playing
-	case xiaomi.PlayPaused:
-		out.State = home.Paused
 	}
 	if p.Volume >= 0 {
 		out.Volume = &p.Volume

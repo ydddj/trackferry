@@ -3,12 +3,13 @@ import { createPortal } from 'react-dom';
 import { api, ApiError, type Device, type FolderVideo, type MVFile, type MVFolders, type MVItem } from '../api';
 import { deviceTitle, length, singer } from '../copy';
 import { connected, HERE } from '../ear';
-import { here, hereNow, hereSong, setMVMediaKeys, useHere, useSleepUntil } from '../here';
+import { cancelPendingPlay, here, hereNow, hereSong, setMVMediaKeys, useHere, useSleepUntil } from '../here';
 import { onDeck, songOf, useLive, type Flow, type Sounding } from '../live';
 import { mediaRanges, type MediaRange } from '../media-clock';
 import { autoCropMV, choose, folderVideoURL, leave, recallForSongMV, sharpness, verdict, watchMVScan, whyNot, type Can, type Far, type Leave } from '../mv';
 import { useTarget } from '../outputs';
 import { useSession } from '../session';
+import { coverFrame, coverPose } from '../stage/coverMotion';
 import { coverURL } from '../stage/art';
 import { activeTV, commandTV, tvID } from '../tv';
 import { Bubbles, Drift, TalkButton, TalkSheet, useBubbles, useTalkState } from './Comments';
@@ -156,6 +157,7 @@ function run(of: Showing, item: FolderVideo | null, at = 0) {
   const nth = ++turn, current = () => nth === turn ? now(of) : null;
   const { video, song } = of;
   if (!show!.leave || show!.leave.over) {
+    cancelPendingPlay();
     const look = () => song ? farOf(song.id) : null, carry = recallForSongMV(!!song, leaving);
     leaving = null;
     show = { ...show!, leave: leave(song?.id ?? 0, player, look(), (text) => tell(text), look, carry) };
@@ -330,7 +332,7 @@ function Picker({ song, onDone }: { song: MVSong; onDone: (items?: MVItem[], tex
 
 // ---- 播放页
 
-const calm = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
+const calm = () => !Element.prototype.animate || matchMedia('(prefers-reduced-motion: reduce)').matches;
 /** 竖着拿的手机和平板：画面在品牌栏下面，信息和按钮再往下。其余都是画面铺满、按钮浮在上面。 */
 const upright = matchMedia('(orientation: portrait) and (max-width: 1100px)');
 const useUpright = () => useSyncExternalStore((f) => { upright.addEventListener('change', f); return () => upright.removeEventListener('change', f); }, () => upright.matches);
@@ -377,11 +379,11 @@ const watchVP = (f: () => void) => {
 };
 const useViewport = () => useSyncExternalStore(watchVP, getVP);
 /** 封面从哪里飞出来，也飞回哪里；看不见了就不飞。 */
-function sourceOf(track: number): DOMRect | null {
+function sourceOf(track: number) {
   const tag = document.querySelector(`[data-mv="${track}"]`);
-  const el = tag?.closest('.scene')?.querySelector('.raft') ?? tag?.closest('li')?.querySelector('.cover');
-  const b = el?.getBoundingClientRect();
-  return b && b.width > 0 && b.bottom > 0 && b.top < innerHeight ? b : null;
+  const el = tag?.closest('.scene')?.querySelector('.raft .art-slot') ?? tag?.closest('li')?.querySelector('.cover');
+  const b = el && coverFrame(el);
+  return b && b.width > 0 && b.top + b.height > 0 && b.top < innerHeight ? b : null;
 }
 type OldVideo = HTMLVideoElement & { webkitSupportsPresentationMode?: (m: string) => boolean; webkitSetPresentationMode?: (m: string) => void; webkitPresentationMode?: string };
 type OldBox = HTMLElement & { webkitRequestFullscreen?: () => void };
@@ -513,6 +515,7 @@ function Screen({ s }: { s: Showing }) {
   const [playing, setPlaying] = useState(false);
   const [waiting, setWaiting] = useState(false);
   const [seen, setSeen] = useState(false); // 已经有画面了
+  const interrupted = useRef<ReturnType<typeof coverFrame> | null>(null);
   const [landed, setLanded] = useState(calm); // 封面飞到位了
   const [ratio, setRatio] = useState(0);
   const [aim, setAim] = useState<number | null>(null);
@@ -555,26 +558,32 @@ function Screen({ s }: { s: Showing }) {
   // 焦点在主按钮上：能放时是播放键，放不了时是「重试」或「回到歌曲」。
   useLayoutEffect(() => { (on ? main : first).current?.focus({ preventScroll: true, ...(on && { focusVisible: false }) }); }, [on]);
 
-  // 从封面的位置展开，关掉时收回去。
+  // 进出共用同一个轮廓。打开中途就返回时，从当前帧反向收起。
   useLayoutEffect(() => {
-    if (calm()) return;
-    const c = cover.current!, from = sourceOf(song.id), to = c.getBoundingClientRect();
-    const fly = from
-      ? c.animate([{ transform: `translate(${from.left + from.width / 2 - to.left - to.width / 2}px, ${from.top + from.height / 2 - to.top - to.height / 2}px) scale(${from.width / to.width})` }, { transform: 'none' }], { duration: 520, easing: 'cubic-bezier(.16, 1, .3, 1)' })
-      : c.animate([{ transform: 'scale(.92)', opacity: 0 }, { transform: 'none', opacity: 1 }], { duration: 360, easing: 'cubic-bezier(.16, 1, .3, 1)' });
-    const done = () => setLanded(true);
-    fly.finished.then(done, done);
-    return () => fly.cancel();
-  }, [song.id]);
-  useLayoutEffect(() => {
-    if (!closing) return;
-    if (filling()) unfill();
-    if (calm()) { gone(); return; }
-    const c = cover.current!, to = full || lay ? null : sourceOf(song.id), from = c.getBoundingClientRect();
-    if (to) c.animate([{ transform: 'none' }, { transform: `translate(${to.left + to.width / 2 - from.left - from.width / 2}px, ${to.top + to.height / 2 - from.top - from.height / 2}px) scale(${to.width / from.width})` }], { duration: 380, easing: 'cubic-bezier(.3, 0, .1, 1)', fill: 'forwards' });
-    const timer = setTimeout(gone, to ? 380 : 240);
-    return () => clearTimeout(timer);
-  }, [closing]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (closing && filling()) unfill();
+    if (calm()) { if (closing) gone(); return; }
+    const c = cover.current!;
+    const origin = coverFrame(c);
+    const source = full || lay ? null : sourceOf(song.id);
+    const rest = coverPose(closing ? interrupted.current ?? origin : origin, origin);
+    const away = source ? coverPose(source, origin) : { opacity: 0, clipPath: rest.clipPath };
+    const timing = {
+      duration: closing ? (source ? 380 : 240) : (source ? 520 : 360),
+      easing: closing ? 'cubic-bezier(.3, 0, .1, 1)' : 'cubic-bezier(.16, 1, .3, 1)',
+      fill: closing ? 'forwards' as const : 'none' as const,
+    };
+    const [start, end] = closing ? [rest, away] : [away, rest];
+    const { clipPath: a, ...from } = start, { clipPath: b, ...to } = end;
+    const fly = c.animate([from, to], timing);
+    const image = c.firstElementChild!;
+    const clip = image.animate([{ clipPath: a }, { clipPath: b }], timing);
+    fly.onfinish = () => { if (closing) gone(); else setLanded(true); };
+    return () => {
+      interrupted.current = fly.playState === 'running' ? coverFrame(image) : null;
+      fly.cancel();
+      clip.cancel();
+    };
+  }, [song.id, closing]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     const tick = () => {
@@ -908,7 +917,7 @@ function farFrom(track: number, target: string, devices: Device[], flows: () => 
     const x = onDeck(flows(), target);
     return !x ? 'gone' : x.run?.id !== run || songOf(x)?.track_id !== track ? 'other' : x.player?.phase === 'playing' ? 'playing' : x.player?.phase === 'paused' ? 'held' : 'busy';
   };
-  return { name: deviceTitle(d), stop: () => state() === 'playing' ? api.speakerHandoffPause(target, run) : Promise.resolve(), resume: () => state() !== 'gone' && state() !== 'other' ? api.press(target, 'play') : Promise.resolve(), next: () => (state() === 'held' || state() === 'playing') ? api.press(target, 'next').catch((e) => { if ((e as ApiError).code !== 'no_song') throw e; }) : Promise.resolve(), state };
+  return { name: deviceTitle(d), stop: () => state() === 'playing' ? api.speakerHandoffPause(target, run) : Promise.resolve(), resume: () => state() !== 'gone' && state() !== 'other' ? api.press(target, 'play', { run_id: run }) : Promise.resolve(), next: () => (state() === 'held' || state() === 'playing') ? api.press(target, 'next', { run_id: run }).catch((e) => { if ((e as ApiError).code !== 'no_song') throw e; }) : Promise.resolve(), state };
 }
 
 /** 整个页面只放一个：清单、播放页、改配对话框和它们要说的话都在这里。 */

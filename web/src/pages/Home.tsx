@@ -3,9 +3,10 @@ import type { Command, Device, LayerName, ObserverStatus, Route, TakeoverRun } f
 import { api, ApiError } from '../api';
 import { useSession } from '../session';
 import { homeReady } from '../permissions';
-import { localPlayer } from '../experience';
+import { experienceVersion, localPlayer } from '../experience';
 import { DesktopList, HistoryButton, RandomButton, SourceChip, TimerButton } from '../local-player/PlayerTools';
 import { Cover } from '../components/Cover';
+import { ArtSlot } from '../components/PlayingArt';
 import { AcquireButton } from '../components/Acquire';
 import { AddTo } from '../components/AddTo';
 import { SpeakerChip } from '../components/SpeakerChip';
@@ -39,6 +40,7 @@ import { scrollBehavior, type Place } from '../nav';
 import { isServer, learnSources, line, ms, onlineFrom, outcome, pushed, resolveOrigin, sourceDisplayName, stopLabel, tally } from '../route';
 import { brandPicture, playingPicture, useWater } from '../stage/Stage';
 import { useBrand } from '../brand';
+import { SpeakerSleepButton } from '../components/SpeakerSleepButton';
 
 const PAGE = 50;
 /** Rows of the log shown at once. */
@@ -282,7 +284,7 @@ export function Home({ devices, navigate, onRelink }: HomeProps) {
   const brand = useBrand();
   const native = !scene?.route || scene.route.decision === 'native';
   const pic = native ? brandPicture(brand.imageUrl) : playingPicture(scene.route!, 1024);
-  const ready = homeReady({ listen, tv: !!tv, canSettings, observer: !!obs, commands: !!cmds });
+  const ready = homeReady({ listen, tv: !!tv, playingHere: isHere, canSettings, observer: !!obs, commands: !!cmds });
   useEffect(() => { if (ready) water?.show(pic); }, [water, pic.src, ready]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const onlineKey = native ? undefined : isHere ? hereSong(h)?.online : tv ? tvTrack?.online || playback?.current.online : scene?.run?.song?.online;
@@ -325,7 +327,7 @@ export function Home({ devices, navigate, onRelink }: HomeProps) {
       : { key: `t${v.track_id}`, track_id: v.track_id, title: v.title, artist: singer(v.artist), album: v.album, cover: v.cover, duration_ms: v.duration_ms })
     : tv || (rs && heardOn) ? (v: SongVersion) => swapOn(tv ? tvTarget(tv.id) : heardOn!, v.online ? { online: v.online, title: v.title, artist: v.artist } : { id: v.track_id }) : undefined;
 
-  // The raft is laid out by CSS; the water draws what stands on it.
+  // 舞台与倒影共用同一个落点。
   useLayoutEffect(() => {
     if (!water || !ready) return;
     const set = (hard: boolean) => {
@@ -333,7 +335,7 @@ export function Home({ devices, navigate, onRelink }: HomeProps) {
       if (!b) return;
       const r = native ? null : { x: b.left, y: b.top, w: b.width, h: b.height };
       if (hard) water.nudge(r, b.bottom - 2);
-      else water.place(r, b.bottom - 2);
+      else water.place(r, b.bottom - 2, true);
     };
     set(false);
     const onScroll = () => set(true);
@@ -427,7 +429,7 @@ export function Home({ devices, navigate, onRelink }: HomeProps) {
     ...(error ? [{ tone: 'error' as const, text: error }] : []),
     ...(obs?.paused === 'relink_required' ? [{ tone: 'error' as const, text: '小米登录已失效，听不到点歌', act: '重新登录', go: onRelink }] : []),
     ...(!hideVoiceHint && obs?.paused === 'unlinked' ? [{ tone: 'warn' as const, text: '还没有关联小米账号，听不到点歌', act: '关联账号', go: onRelink, dismissible: true }] : []),
-    ...(!hideVoiceHint && obs?.paused === 'off' ? [{ tone: 'info' as const, text: '听歌识别已关闭，说话点歌没反应，从这里送歌照常', act: '去打开', go: () => navigate({ page: 'account' }), dismissible: true }] : []),
+    ...(!hideVoiceHint && obs?.paused === 'off' ? [{ tone: 'info' as const, text: '听歌识别已关闭，说话点歌没反应，从这里送歌照常', act: '去打开', go: () => navigate({ page: 'account', id: 'listen' }), dismissible: true }] : []),
     ...(obs?.paused === 'sleep' ? [{ tone: 'info' as const, text: '在睡眠时段，说话点歌没反应，从这里送歌照常' }] : []),
     ...(!hideVoiceHint && obs && !obs.paused && obs.devices.length === 0 ? [{ tone: 'info' as const, text: '还没有音箱在听', act: '去选音箱', go: () => navigate({ page: 'speakers' }), dismissible: true }] : []),
   ];
@@ -441,6 +443,8 @@ export function Home({ devices, navigate, onRelink }: HomeProps) {
   const sign = (d: string) => <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={d} /></svg>;
   const tail = <>
     {listen ? <TimerButton /> : tv ? <SwitchOutput key={ear} source={tvTarget(tv.id)} devices={devices} /> : isHere ? <SwitchOutput key={ear} source={HERE} devices={devices} /> : deck ? <SwitchOutput key={ear} source={deck.device_id} devices={devices} /> : null}
+    {!listen && deck?.device_id === ear && deck.mode === 'takeover' && deck.takeover_allowed &&
+      <SpeakerSleepButton key={`sleep:${experienceVersion()}:${ear}`} device={deck} />}
     {scene && !tv && !isHere && <button type="button" className="foot-btn foot-flow" onClick={() => navigate(flowOf)} aria-label="看它怎么走" title="流转">{sign('M4 7h7c3 0 3 10 6 10h3M4 17h5M16 7h4M17.5 4.5 20 7l-2.5 2.5M17.5 14.5 20 17l-2.5 2.5')}</button>}
     {talk && <TalkButton />}
     {listen ? <HistoryButton /> : phone && !tv && <button type="button" className="foot-btn" onClick={() => { setPage(0); setHistory(true); }} aria-haspopup="dialog" aria-label="点歌记录" title="点歌记录">{sign('M12 7.5V12l3 2M4.6 9.5A8 8 0 1 1 4 12M4 5.5v4.2h4.2')}</button>}
@@ -503,7 +507,8 @@ export function Home({ devices, navigate, onRelink }: HomeProps) {
     <div className="home">
       <section className={`scene ${words ? 'player' : ''} ${wide ? 'player-wide' : ''} ${many ? 'with-spks' : ''} ${scene ? '' : 'idle'}`} onPointerDown={touch} onPointerMove={trail}>
         {phone && alerts.length > 0 && <div className="scene-alerts">{alerts.map((a) => <div key={a.text} className={`scene-alert ${a.tone}`} role={a.tone === 'error' ? 'alert' : 'status'}><span>{a.text}</span><div className="scene-alert-acts">{a.act && <button type="button" onClick={a.go}>{a.act}</button>}{a.dismissible && <button type="button" className="scene-alert-x" aria-label="关闭提示" onClick={() => setDismissModal(true)}><svg viewBox="0 0 14 14" width="12" height="12" aria-hidden="true"><path d="M2.5 2.5l9 9M11.5 2.5l-9 9" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" /></svg></button>}</div></div>)}</div>}
-        <div className="raft" ref={raft}>{native && <Fish water mood={trying ? 'searching' : 'idle'} />}</div>
+        <div className="raft" ref={raft}>{native ? <Fish water mood={trying ? 'searching' : 'idle'} />
+          : <ArtSlot picture={pic} layout={wide ? 'wide' : words ? 'lyrics' : 'large'} />}</div>
         <div className="words">
           <div className="title" key={`t${scene?.key}`}>
           <p className="said">{listen ? isHere ? h.waiting ? '正在缓冲…' : h.on ? '正在播放' : `上次听到 ${length(h.at) || '0:00'}` : '从曲库或搜索里选一首' : isHere ? [`在${hereName}放`, h.list].filter(Boolean).join('　') : onTV ? `在${tv!.name}放` : scene ? <>{scene.said ? `“${scene.said}”` : sentBy(scene.route, byOf(flows, scene.run?.id))}<span>{where}</span></> : ownDevice ? '从曲库或搜索里选一首' : '对音箱说“小爱同学，播放晴天”'}</p>
@@ -515,7 +520,7 @@ export function Home({ devices, navigate, onRelink }: HomeProps) {
           {r && native && <p className="by">{r.reason || '由小爱处理'}</p>}
           {r && !native && (r.track_id || r.online) ? <div className="acts">
             <Heart key={`h${r.track_id || r.online}/${kept?.key}`} trackID={r.track_id} online={r.online} title={t} />
-            <AddTo song={r.track_id ? { track_id: r.track_id } : { key: r.online! }} title={t} />
+            <AddTo cover={r.cover} song={r.track_id ? { track_id: r.track_id } : { key: r.online! }} title={t} />
             {r.track_id ? <MVTag className="mv-tag-big" song={{ id: r.track_id, title: t, artist: r.artist ?? '', album: r.album, cover: r.cover }} /> : null}
             {!words && <FindLyricsButton trackID={r.track_id} onlineKey={r.online} title={t} />}
             {!listen && !r.track_id && r.online && <AcquireButton song={{ key: r.online, title: t, artist: singer(r.artist), album: singer(r.album) }} />}

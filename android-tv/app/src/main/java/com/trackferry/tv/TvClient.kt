@@ -1,5 +1,6 @@
 package com.trackferry.tv
 
+import com.trackferry.audio.LocalFormats
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.LruCache
@@ -91,7 +92,18 @@ internal data class NasTrack(val id: Long, val title: String, val artist: String
                              val memberOnly: Boolean = false)
 internal data class ListeningQueue(val tracks: List<NasTrack>, val playlist: String = "", val title: String = "", val ordered: Boolean = false,
                                    val resumeIndex: Int = -1, val resumePosition: Long = 0, val shuffled: Boolean = false,
-                                   val about: ListAbout? = null)
+                                   val about: ListAbout? = null, val total: Int = tracks.size, val offset: Int = 0,
+                                   val startIndex: Int = resumeIndex.coerceAtLeast(0))
+
+/** 只在浏览或发起播放时请求一段。车机存歌、转存和加入歌单仍用整份。 */
+internal data class TvSelection(
+    val trackId: Long = 0, val online: String = "", val order: String = "",
+    val shuffle: Boolean = false, val restart: Boolean = false, val browse: Int? = null,
+)
+
+internal const val TV_BROWSE_PAGE = 500
+internal data class FolderPage(val offset: Int = 0, val query: String = "")
+
 /** 列表的来历：怎么来的、歌从哪来、为什么这么排，服务端写好，各端照着显示。 */
 internal data class ListAbout(val summary: String, val points: List<String>) {
     companion object {
@@ -186,6 +198,8 @@ internal data class TvFolderDetail(
     val resumeRecursive: Boolean = false,
     val resumeTrackId: Long = 0L,
     val videos: List<MvItem> = emptyList(),
+    val trackOffset: Int = 0,
+    val trackTotal: Int = tracks.size,
 )
 /** 在线搜到的一张专辑或一位歌手：和网页一样当只读歌单打开、放，编号是「album:酷我:1287」这样的。 */
 internal data class OnlineShelf(val kind: String, val id: String, val source: String, val name: String, val artist: String,
@@ -252,7 +266,7 @@ internal fun followDevice(o: JSONObject) = FollowDevice(o.optString("id"), o.opt
         it.optLong("duration_ms"), it.optString("cover"), it.optString("online"), it.optString("source"),
         origin = it.optString("origin"), byName = it.optBoolean("by_name")) }?.takeIf { it.title.isNotBlank() },
     o.optLong("position_ms").coerceAtLeast(0), o.optLong("duration_ms").coerceAtLeast(0))
-internal class TvHttpError(val status: Int, message: String) : IOException(message)
+internal class TvHttpError(val status: Int, message: String, val code: String = "") : IOException(message)
 private const val MAX_APP = 80L shl 20
 
 /** The app of the server's version, as the server has it ready (see internal/update/tv.go). */
@@ -400,8 +414,8 @@ internal object TvClient {
     internal fun body(response: Response): okhttp3.ResponseBody {
         val body = response.body ?: throw IOException("服务器没有返回数据")
         if (!response.isSuccessful) {
-            val detail = runCatching { JSONObject(response.peekBody(8192).string()).optString("message") }.getOrNull()
-            throw TvHttpError(response.code, detail?.takeIf { it.isNotBlank() } ?: "服务器暂不可用（${response.code}）")
+            val detail = runCatching { JSONObject(response.peekBody(8192).string()) }.getOrNull()
+            throw TvHttpError(response.code, detail?.optString("message")?.takeIf { it.isNotBlank() } ?: "服务器暂不可用（${response.code}）", detail?.optString("error").orEmpty())
         }
         return body
     }
@@ -508,17 +522,17 @@ internal class NasConnection(val link: TvLink, private val transport: OkHttpClie
     // 文件夹和播放列表可能超过普通 JSON 响应的上限。只给单行建临时对象，元数据可以在歌曲之后到达。
     private suspend fun readSongs(
         request: Request,
-        preview: ((TvFolderDetail) -> Unit)? = null,
+        preview: ((TvFolderDetail) -> Unit)? = null, page: FolderPage? = null,
     ): SongRows = withContext(Dispatchers.IO) {
         val call = http.newCall(request)
         suspendCancellableCoroutine { pending ->
             pending.invokeOnCancellation { call.cancel() }
-            pending.resumeWith(runCatching { call.execute().use { readSongs(it, preview) } })
+            pending.resumeWith(runCatching { call.execute().use { readSongs(it, preview, page) } })
         }
     }
 
     private fun readSongs(
-        response: Response, preview: ((TvFolderDetail) -> Unit)?,
+        response: Response, preview: ((TvFolderDetail) -> Unit)?, page: FolderPage?,
     ): SongRows {
         val tracks = ArrayList<NasTrack>()
         val children = ArrayList<TvFolderNode>()
@@ -541,6 +555,11 @@ internal class NasConnection(val link: TvLink, private val transport: OkHttpClie
                     input.skipValue()
                     continue
                 }
+                // 旧服务端会先写目录头，再分批写整层歌曲。只保留当前页，继续读完校验总数和尾部字段。
+                val legacy = page?.takeIf { name == "tracks" && !header.has("track_from") &&
+                    (header.getAsJsonObject("folder")?.get("direct_tracks")?.asInt ?: 0) > MAX_QUEUE }
+                var rows = 0
+                var matches = 0
                 input.beginArray()
                 while (input.hasNext()) {
                     if (input.peek() != JsonToken.BEGIN_OBJECT) {
@@ -551,7 +570,21 @@ internal class NasConnection(val link: TvLink, private val transport: OkHttpClie
                         val row = input.readRow()
                         if (row.optLong("id") > 0) videos.add(mvItem(row))
                     } else {
-                        tracks.add(song(input.readRow()))
+                        rows++
+                        if (legacy != null) {
+                            if (legacy.query.isEmpty() && matches++ !in legacy.offset until legacy.offset + TV_BROWSE_PAGE) {
+                                input.skipValue()
+                                continue
+                            }
+                            val row = input.readRow()
+                            if (legacy.query.isNotEmpty() && (!row.optString("title").contains(legacy.query, true) ||
+                                    matches++ !in legacy.offset until legacy.offset + TV_BROWSE_PAGE)) continue
+                            tracks.add(song(row))
+                        } else {
+                            if (tracks.size == MAX_QUEUE && (page != null || response.request.url.queryParameter("window") == "1"))
+                                throw TvHttpError(400, "列表超过 20,000 首，请更新服务端", "large_queue")
+                            tracks.add(song(input.readRow()))
+                        }
                         if (tracks.size == 64 && preview != null && header.has("folder")) {
                             val meta = JSONObject(header.toString())
                             if (meta.optJSONObject("folder")?.optInt("direct_tracks") ?: 0 > 512) {
@@ -561,6 +594,11 @@ internal class NasConnection(val link: TvLink, private val transport: OkHttpClie
                     }
                 }
                 input.endArray()
+                if (legacy != null) {
+                    check(rows == header.getAsJsonObject("folder").get("direct_tracks").asInt) { "文件夹数据不完整" }
+                    header.addProperty("track_from", legacy.offset)
+                    header.addProperty("track_total", matches)
+                }
             }
             input.endObject()
             check(input.peek() == JsonToken.END_DOCUMENT) { "曲库数据不完整" }
@@ -568,14 +606,17 @@ internal class NasConnection(val link: TvLink, private val transport: OkHttpClie
         return SongRows(JSONObject(header.toString()), children, tracks, videos)
     }
 
-    suspend fun folderDetail(id: String = "", childSort: String = "name", sort: String = "", onPreview: ((TvFolderDetail) -> Unit)? = null): TvFolderDetail {
-        val url = TvClient.folderUrl(link.server.address, id)
+    suspend fun folderDetail(id: String = "", childSort: String = "name", sort: String = "", page: FolderPage = FolderPage(), onPreview: ((TvFolderDetail) -> Unit)? = null): TvFolderDetail {
+        val url = TvClient.folderUrl(link.server.address, id).addQueryParameter("track_from", page.offset.toString())
+        if (page.query.isNotBlank()) url.addQueryParameter("track_q", page.query)
         if (childSort.isNotBlank()) url.addQueryParameter("child_sort", childSort)
         if (sort.isNotBlank()) url.addQueryParameter("sort", sort)
         val (r, children, tracks, videos) = readSongs(Request.Builder().url(url.build())
-            .header("Authorization", "Bearer ${link.token}").build(), onPreview)
+            .header("Authorization", "Bearer ${link.token}").build(), onPreview, page)
         val node = r.optJSONObject("folder")
-        check(node != null && !node.isNull("id") && node.optString("id").isNotBlank() && node.optInt("direct_tracks", tracks.size) == tracks.size) { "文件夹数据不完整" }
+        val expected = if (r.has("track_from")) minOf(TV_BROWSE_PAGE, r.getInt("track_total") - r.getInt("track_from"))
+            else node?.optInt("direct_tracks", tracks.size)
+        check(node != null && !node.isNull("id") && node.optString("id").isNotBlank() && expected == tracks.size) { "文件夹数据不完整" }
         return folder(r, children, tracks, videos)
     }
 
@@ -591,6 +632,8 @@ internal class NasConnection(val link: TvLink, private val transport: OkHttpClie
             children = children,
             tracks = tracks,
             videos = videos,
+            trackOffset = r.optInt("track_from"),
+            trackTotal = r.optInt("track_total", tracks.size),
             ordered = rules?.optBoolean("ordered") == true,
             remember = rules?.optBoolean("remember") == true,
             randomExcluded = r.optBoolean("random_excluded"),
@@ -663,12 +706,12 @@ internal class NasConnection(val link: TvLink, private val transport: OkHttpClie
         val body = JSONObject().put("ids", JSONArray(ids)).put("song", song.json())
         return slowPost("lists/playlist-writes", body).optJSONArray("targets").objects().map(::writeTarget)
     }
-    fun writeTrackBatch(id: String, tracks: List<Long>): WriteTarget {
+    fun writeTrackBatch(id: String, tracks: List<Long>): List<WriteTarget> {
         require(tracks.size in 1..2000)
         val songs = JSONArray().apply { tracks.forEach { put(SongRef(it).json()) } }
         val body = JSONObject().put("ids", JSONArray(listOf(id))).put("songs", songs)
         val reply = slowPost("lists/playlist-writes/batch", body, clients.batchHttp)
-        return reply.getJSONArray("targets").objects().map(::writeTarget).single { it.id == id }
+        return reply.optJSONArray("targets").objects().map(::writeTarget)
     }
     /** 转存的概况：能不能转存、最近的任务各到哪一步。 */
     fun acquire() = TvAcquire.of(get("acquire"))
@@ -750,11 +793,26 @@ internal class NasConnection(val link: TvLink, private val transport: OkHttpClie
         return post("sync",data)
     }
     fun resolve(refs: JSONArray) = post("resolve",JSONObject().put("items",refs)).optJSONArray("tracks").tracks()
+    // 长接力已在服务端取好范围，逐行读资料，避免同时留着整棵 JSON 和两万首歌。
+    suspend fun resolveWindow(refs: JSONArray): List<NasTrack> {
+        val request = TvClient.request(link.server.address, "resolve", link.token, emptyList()).newBuilder()
+            .post(JSONObject().put("items", refs).toString().toRequestBody("application/json".toMediaType())).build()
+        return readSongs(request).tracks.also { check(it.size == refs.length()) { "接力列表不完整" } }
+    }
     fun pending(id: String) = get("pending", "command" to id).optBoolean("pending")
     suspend fun queue(item: Collection) = listeningQueue(item).tracks
-    suspend fun listeningQueue(item: Collection, only: String = ""): ListeningQueue {
+    suspend fun listeningQueue(item: Collection, only: String = "", selection: TvSelection? = null): ListeningQueue {
         val params = mutableListOf("source" to item.source, "id" to item.id, "name" to item.name)
         if (only.isNotBlank()) params += "only" to only
+        selection?.let {
+            params += "window" to "1"
+            if (it.trackId > 0) params += "track_id" to it.trackId.toString()
+            else if (it.online.isNotBlank()) params += "online" to it.online
+            if (it.order.isNotBlank()) params += "order" to it.order
+            if (it.shuffle) params += "shuffle" to "1"
+            if (it.restart) params += "from_start" to "1"
+            if (it.browse != null) params += "browse" to it.browse.toString()
+        }
         val (data, _, tracks) = readSongs(TvClient.request(link.server.address, "queue", link.token, params))
         val rules = data.optJSONObject("listening")
         val resume = data.optJSONObject("resume")
@@ -762,9 +820,25 @@ internal class NasConnection(val link: TvLink, private val transport: OkHttpClie
             if (track.id > 0) track.id == saved.optLong("track_id") else track.online == saved.optString("online")
         } } ?: -1
         val ordered = rules?.optBoolean("ordered") == true
+        val total = data.optInt("total", tracks.size)
+        val browsing = selection?.browse != null && total > MAX_QUEUE
+        val start = data.optInt("index", when {
+            selection == null -> selected.coerceAtLeast(0)
+            selection.trackId > 0 -> tracks.indexOfFirst { it.id == selection.trackId }
+            selection.online.isNotEmpty() -> tracks.indexOfFirst { it.online == selection.online }
+            selection.restart -> 0
+            else -> selected.coerceAtLeast(0)
+        })
+        if (total > MAX_QUEUE && !browsing) {
+            check(tracks.size == MAX_QUEUE && start in tracks.indices) { "播放列表不完整" }
+            if (selection != null && (selection.trackId > 0 && tracks[start].id != selection.trackId ||
+                    selection.online.isNotEmpty() && tracks[start].online != selection.online))
+                throw TvHttpError(409, "歌曲已移走，请刷新列表")
+        }
         return ListeningQueue(tracks, data.optString("playlist_id").takeIf { rules?.optBoolean("remember") == true }.orEmpty(),
-            data.optString("name"), ordered, selected, resume?.optLong("position_ms") ?: 0,
-            shuffled = item.source == "library_random" && !ordered, about = ListAbout.from(data))
+            data.optString("name"), ordered, if (browsing) resume?.optInt("index", -1) ?: -1 else selected,
+            resume?.optLong("position_ms") ?: 0, shuffled = item.source == "library_random" && !ordered,
+            about = ListAbout.from(data), total = total, offset = data.optInt("from"), startIndex = start)
     }
     /** Songs to go on with after one put on alone, as the browser does. */
     fun drift() = get("queue", "source" to "random").optJSONArray("tracks").tracks()
@@ -1067,6 +1141,13 @@ internal class NasConnection(val link: TvLink, private val transport: OkHttpClie
         val kbps = lockedParam ?: link.activeKbps
         if (kbps > 0 && request.url.queryParameter("track") != null && request.url.queryParameter("online") == null) {
             url.addQueryParameter("kbps", kbps.toString())
+        } else if (kbps == 0 && request.url.queryParameter("track") != null && request.url.queryParameter("online") == null) {
+            if (request.url.queryParameter("compat") == "1") {
+                url.addQueryParameter("wma", "mp3")
+            } else {
+                url.addQueryParameter("originals", LocalFormats.originals)
+                if (LocalFormats.available) url.addQueryParameter("wma", "original")
+            }
         }
         val client = when {
             preload != null -> clients.audioHttp.newBuilder().apply { interceptors().add(0, preload) }.build()
@@ -1136,10 +1217,16 @@ internal data class SongRef(val track: Long = 0, val key: String = "", val title
     }
 }
 /** 收藏或歌单的一处写入结果：changed、unchanged、queued（先转存再加）、skipped、failed。 */
-internal data class WriteTarget(val id: String, val name: String, val status: String, val message: String) {
+internal data class WriteTarget(
+    val id: String, val name: String, val status: String, val message: String,
+    val added: Int = 0, val unchanged: Int = 0, val queued: Int = 0,
+) {
     val ok get() = status == "changed" || status == "unchanged" || status == "queued"
 }
-private fun writeTarget(o: JSONObject) = WriteTarget(o.optString("id"), o.optString("name"), o.optString("status"), o.optString("message"))
+private fun writeTarget(o: JSONObject) = WriteTarget(
+    o.optString("id"), o.optString("name"), o.optString("status"), o.opt("message") as? String ?: "",
+    o.optInt("added").coerceAtLeast(0), o.optInt("unchanged").coerceAtLeast(0), o.optInt("queued").coerceAtLeast(0),
+)
 internal data class AcquireBatchResult(
     val tasks: List<TvAcquireTask>, val overview: TvAcquire,
     val uncertain: Int = 0, val remaining: Int = 0, val problem: Exception? = null,
@@ -1164,7 +1251,7 @@ internal enum class AcquireHint(val text: String, val warning: Boolean = false) 
 }
 
 // 电视重新转存只提交歌曲。补同步要按原任务编号重试，才能带上原来的目标。
-internal const val RETRY_ACQUIRE_ON_WEB = "请管理员在网页「设置 → 转存与热评 → 下载转存」打开原任务，点「重试这首」"
+internal const val RETRY_ACQUIRE_ON_WEB = "请管理员在网页「设置 → 找歌 → 转存」打开原任务，点「重试这首」"
 private val legacySyncFailure = Regex("(?:但)?收藏和歌单(?:有的)?没同步上?$")
 
 /** 电视不接收保存路径。重试会沿用任务编号，先看本次结果，再用曲目编号补足旧消息。 */

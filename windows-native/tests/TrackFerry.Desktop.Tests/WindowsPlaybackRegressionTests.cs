@@ -10,7 +10,7 @@ using Xunit;
 
 namespace TrackFerry.Desktop.Tests;
 
-public sealed class WindowsPlaybackRegressionTests : IAsyncLifetime
+public sealed partial class WindowsPlaybackRegressionTests : IAsyncLifetime
 {
     private readonly DirectoryInfo _root = Directory.CreateTempSubdirectory("tf-playback-");
     private readonly HttpListener _listener = new();
@@ -18,6 +18,7 @@ public sealed class WindowsPlaybackRegressionTests : IAsyncLifetime
     private readonly ConcurrentQueue<string> _bodies = new();
     private readonly NetworkRouteManager _route = new((_, _, _) => Task.FromResult(new PingProbeResult(true, "mock", null, 1)));
     private CoreMusicRepository _repository = null!;
+    private int _handoffStart;
     private Task _server = null!;
     private Func<string, (int Status, string Body)> _reply = _ => (503, "{}");
 
@@ -48,6 +49,11 @@ public sealed class WindowsPlaybackRegressionTests : IAsyncLifetime
             if (context.Request.HasEntityBody)
                 using (var reader = new StreamReader(context.Request.InputStream, context.Request.ContentEncoding))
                     requestBody = await reader.ReadToEndAsync();
+            if (path.EndsWith("/handoff") && context.Request.HttpMethod=="POST")
+            {
+                using var msg=System.Text.Json.JsonDocument.Parse(requestBody);
+                _handoffStart=msg.RootElement.TryGetProperty("index",out var index) ? index.GetInt32() : 0;
+            }
             _bodies.Enqueue(requestBody);
             var (status, body) = _reply(path);
             context.Response.StatusCode = status;
@@ -106,6 +112,29 @@ public sealed class WindowsPlaybackRegressionTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task FolderAndRowSendDifferentStartingPositions()
+    {
+        _reply = path => path.EndsWith("/ping") ? (200, """{"capabilities":{"play_sessions":true}}""") :
+            path.EndsWith("/handoff") ? (200, """{"confirmed":true}""") :
+            (200, """{"id":"q","index":0,"total":2,"mode":"order","window":[{"index":0,"slot":0,"id":11,"playable":true},{"index":1,"slot":1,"id":12,"playable":true}]}""");
+        using var audio = new SynthFallbackAudioEngine();
+        using var store = new PlaybackStore(audio, _repository, _route);
+        await store.SelectOutputTargetAsync(new OutputTarget("desk", "测试音箱", OutputTargetKind.XiaoAiSpeaker, "", true, false));
+        await store.PlayLargeFolderAsync(_repository, "demo", true, "", null, null, false);
+        Assert.Contains("POST /api/client/v1/handoff", _calls);
+        Assert.Equal(-1, _handoffStart);
+        await store.PlayLargeFolderAsync(_repository, "demo", true, "", "11", null, false);
+        Assert.Equal(0, _handoffStart);
+        var tracks = (await new SandboxMusicRepository().GetLibraryTracksAsync()).Take(3).ToArray();
+        await store.PlayQueueAsync(tracks);
+        Assert.Equal(-1, _handoffStart);
+        await store.PlayQueueAsync(tracks, 0);
+        Assert.Equal(0, _handoffStart);
+        await store.PlayQueueAsync(tracks, 1, startPosition: TimeSpan.FromSeconds(3));
+        Assert.Equal(1, _handoffStart);
+    }
+
+    [Fact]
     public async Task LongRelayNeverSendsPartialListToTvOrClaimsAnUnconfirmedSpeaker()
     {
         var song = (await new SandboxMusicRepository().GetLibraryTracksAsync()).First();
@@ -114,11 +143,27 @@ public sealed class WindowsPlaybackRegressionTests : IAsyncLifetime
         {
             "/api/client/v1/ping" => (200, """{"capabilities":{"play_sessions":true}}"""),
             "/api/client/v1/play-sessions" => (201, """{"id":"full","total":20001,"index":20000}"""),
+            "/api/client/v1/outputs/tv/commands" => (200, """{"confirmed":true}"""),
             "/api/devices/desk/handoff" => (200, """{"confirmed":false}"""),
             _ => (500, "{}")
         };
-        Assert.False(await _repository.HandoffToRemoteAsync(OutputTargetKind.AndroidTv, "tv", rows, 20000, TimeSpan.Zero));
-        Assert.Empty(_calls);
+        // 电视从本机按位置截取，允许同一首歌出现两次，不创建存档。
+        rows[20000] = rows[10];
+        Assert.True(await _repository.HandoffToRemoteAsync(OutputTargetKind.AndroidTv, "tv", rows, 20000, TimeSpan.FromSeconds(7)));
+        Assert.Equal("POST /api/client/v1/outputs/tv/commands", _calls.Last());
+        using (var tv = System.Text.Json.JsonDocument.Parse(_bodies.Last()))
+        {
+            Assert.DoesNotContain(_calls, path => path.Contains("play-sessions"));
+            Assert.Equal(19999, tv.RootElement.GetProperty("index").GetInt32());
+            var items = tv.RootElement.GetProperty("items");
+            Assert.Equal(20000, items.GetArrayLength());
+            Assert.Equal(11, items[9].GetProperty("id").GetInt32());
+            Assert.Equal(11, items[19999].GetProperty("id").GetInt32());
+            Assert.Equal(7000, tv.RootElement.GetProperty("position_ms").GetInt32());
+            Assert.True(tv.RootElement.GetProperty("wait_for_confirmation").GetBoolean());
+            Assert.False(tv.RootElement.TryGetProperty("from", out _));
+        }
+        rows[20000] = song with { Id = "20001" };
         Assert.False(await _repository.HandoffToRemoteAsync(OutputTargetKind.XiaoAiSpeaker, "desk", rows, 20000, TimeSpan.Zero));
         Assert.Contains("POST /api/devices/desk/handoff", _calls);
         using var body = System.Text.Json.JsonDocument.Parse(_bodies.Last());
@@ -195,6 +240,28 @@ public sealed class WindowsPlaybackRegressionTests : IAsyncLifetime
         _reply = _ => (200, """{"custom":[]}""");
         Assert.Empty((await _repository.GetNonMusicWordsAsync())!.Custom);
         Assert.True((await _repository.SaveNonMusicWordsAsync([])).Ok);
+    }
+
+    [Fact]
+    public async Task NonMusicPresetsRoundTripAndLegacySavesOmitOff()
+    {
+        _reply = _ => (200, """{"builtin":["故事","睡前"],"custom":["小鹿"],"off":["故事"],"max":200}""");
+        var state = (await _repository.GetNonMusicWordsAsync())!;
+        Assert.Equal(["故事"], state.Off);
+        var saved = await _repository.SaveNonMusicWordsAsync(state.Custom, state.Off);
+        Assert.Equal(["故事"], saved.State!.Off);
+        using var body = System.Text.Json.JsonDocument.Parse(_bodies.Last());
+        Assert.Equal("故事", body.RootElement.GetProperty("off")[0].GetString());
+        Assert.Equal("小鹿", body.RootElement.GetProperty("words")[0].GetString());
+        await _repository.SaveNonMusicWordsAsync(state.Custom, []);
+        using var restore = System.Text.Json.JsonDocument.Parse(_bodies.Last());
+        Assert.Equal(0, restore.RootElement.GetProperty("off").GetArrayLength());
+        _reply = _ => (200, """{"custom":[]}""");
+        var legacy = (await _repository.GetNonMusicWordsAsync())!;
+        Assert.Null(legacy.Off);
+        await _repository.SaveNonMusicWordsAsync(legacy.Custom, legacy.Off);
+        using var old = System.Text.Json.JsonDocument.Parse(_bodies.Last());
+        Assert.False(old.RootElement.TryGetProperty("off", out _));
     }
 
     [Fact]

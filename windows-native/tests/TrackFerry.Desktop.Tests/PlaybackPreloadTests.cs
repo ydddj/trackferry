@@ -41,6 +41,8 @@ public sealed partial class PlaybackPreloadTests
     {
         public List<(string Query, string Owner, long? Last)> Requests { get; } = [];
         public int Streams;
+        public string? Handoff;
+        public Func<HttpRequestMessage, Task<HttpResponseMessage>?>? Intercept;
         public Func<HttpResponseMessage> StreamReply = Audio;
         public int Downloads;
         public int Lyrics;
@@ -51,7 +53,9 @@ public sealed partial class PlaybackPreloadTests
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
+            if (Intercept?.Invoke(request) is { } intercepted) return intercepted;
             var uri = request.RequestUri!;
+            if (uri.AbsolutePath.EndsWith("/handoff")) Handoff = request.Content!.ReadAsStringAsync(ct).GetAwaiter().GetResult();
             if (uri.Query.Contains("wma=", StringComparison.Ordinal))
             {
                 WmaRequests.Add(uri);
@@ -76,9 +80,17 @@ public sealed partial class PlaybackPreloadTests
         }
     }
 
-    private sealed class Player(CoreMusicRepository repo) : IAudioEngine, IWmaAudioEngine
+    private class Player(CoreMusicRepository repo) : IAudioEngine, IWmaAudioEngine
     {
         public bool WmaSupported;
+        public bool HasLocalDecoder { get; set; }
+        public bool DecodeFailed;
+        public bool ReadFailed;
+        public bool NoOutput;
+        public byte SelectedCodec;
+        public bool AutoStartLoads;
+        public int AutomaticWrites;
+        public TaskCompletionSource? Applied;
         public Action<string>? OpenWma;
         public readonly List<Action<WmaFailure>> WmaFailures = [];
         public TaskCompletionSource? Resumed;
@@ -99,6 +111,7 @@ public sealed partial class PlaybackPreloadTests
         public List<string> Opened { get; } = [];
         public int Starts;
         public double At;
+        public double Length = 180;
         public bool Running;
         public bool IsNativeBackend => false;
         public bool IsExclusiveModeActive => false;
@@ -110,6 +123,15 @@ public sealed partial class PlaybackPreloadTests
         public event EventHandler? TrackEnded;
         public void End() => TrackEnded?.Invoke(this, EventArgs.Empty);
         public async Task LoadTrackAsync(TrackItem track, string streamUri, bool gaplessPreload = false, CancellationToken ct = default)
+        {
+            await OpenAsync(track, streamUri, gaplessPreload, ct);
+            if (AutoStartLoads) { Running = true; AutomaticWrites++; }
+        }
+
+        public Task LoadPausedAsync(TrackItem track, string streamUri, CancellationToken ct)
+            => OpenAsync(track, streamUri, false, ct);
+
+        private async Task OpenAsync(TrackItem track, string streamUri, bool gaplessPreload, CancellationToken ct)
         {
             Opened.Add(streamUri);
             if (gaplessPreload) throw new InvalidOperationException();
@@ -128,7 +150,7 @@ public sealed partial class PlaybackPreloadTests
         }
 
         public Task PlayAsync(CancellationToken ct = default) { Running = true; Starts++; Resumed?.TrySetResult(); return Task.CompletedTask; }
-        public Task PauseAsync(CancellationToken ct = default) { Running = false; return Task.CompletedTask; }
+        public Task PauseAsync(CancellationToken ct = default) { Running = false; Applied?.TrySetResult(); return Task.CompletedTask; }
         public Task StopAsync(CancellationToken ct = default) { Running = false; return Stopping ?? Task.CompletedTask; }
         public Task<ulong> SeekAsync(TimeSpan position, CancellationToken ct = default)
         {
@@ -143,7 +165,10 @@ public sealed partial class PlaybackPreloadTests
         public IReadOnlyList<AudioDeviceInfo> EnumerateDevices() => [];
         public TfAudioClockSnapshot ReadClockSnapshot() => new()
         {
-            PositionSeconds = At, DurationSeconds = 180, BufferedSeconds = 180, IsPlaying = (byte)(Running ? 1 : 0)
+            PlayedCodec = SelectedCodec,
+            SourceFlags = (DecodeFailed ? AudioSourceFlags.OriginalDecodeFailed : 0)
+                | (ReadFailed ? AudioSourceFlags.ReadFailed : 0) | (NoOutput ? AudioSourceFlags.AwaitingOutput : 0),
+            PositionSeconds = At, DurationSeconds = Length, BufferedSeconds = Length, IsPlaying = (byte)(Running ? 1 : 0)
         };
         public bool TryCopySpectrum(Span<float> dest, out float left, out float right)
         {
@@ -166,15 +191,15 @@ public sealed partial class PlaybackPreloadTests
         public PreloadConnection Network = PreloadConnection.Unmetered;
         public readonly List<string> History = [];
 
-        public Scene(TimeProvider? time = null, Action<string>? beforeStart = null)
+        public Scene(TimeProvider? time = null, Action<string>? beforeStart = null, bool seamless = false, ITrackFerryApiClient? api = null)
         {
             beforeStart?.Invoke(_dir.CreateSubdirectory("stream-cache").FullName);
             Repo = new(_dir.FullName, "demo", Routes, null, Http, time);
             Repo.ConfigureServer(Config, new(NetworkRouteKind.LanDirect, Root, 0, 1, ""));
             Cache.Bind("demo:7");
             Configure(new());
-            Audio = new(Repo);
-            Store = new(Audio, Repo, Routes, () => Now);
+            Audio = seamless ? new SeamPlayer(Repo) : new Player(Repo);
+            Store = new(Audio, Repo, Routes, api, () => Now);
             Store.LocalPlaybackStarted += item => History.Add(item.Id);
         }
 
@@ -401,8 +426,20 @@ public sealed partial class PlaybackPreloadTests
             await s.Cache.LoadAsync(s.Audio, selected, uri, false, s.Now, () => true, CancellationToken.None);
         }
         else await s.Store.PlayQueueAsync([First, selected, Third], 1);
-        Assert.Equal(uri, s.Audio.Opened.Last());
-        Assert.Equal(reason == "quality-before-disconnect" ? 1 : 2, s.Http.Streams);
+        if (reason == "quality-before-disconnect")
+        {
+            // 改过音质的临时文件已失效，断网时也没有真实流可以接替它。
+            Assert.Empty(uri);
+            Assert.Equal(2, s.Audio.Opened.Count);
+            Assert.False(s.Audio.Running);
+            Assert.True(s.Store.ShowingOfflineHint);
+            Assert.Equal(1, s.Http.Streams);
+        }
+        else
+        {
+            Assert.Equal(uri, s.Audio.Opened.Last());
+            Assert.Equal(2, s.Http.Streams);
+        }
         Assert.Equal((0L, 0L), s.Cache.Usage);
         Assert.False(File.Exists(path));
     }

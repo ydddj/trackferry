@@ -55,12 +55,15 @@ type Handle struct {
 	it  *item
 	srv *Server
 
+	binding   *playbackBinding
 	fetched   chan struct{}
 	restarted chan struct{}
 	hold      chan struct{} // non-nil: a replay from the start waits until it is closed
 
 	mu                 sync.Mutex
 	first              Fetch
+	transfers          []*Transfer
+	transferred        bool // a song response beyond HEAD or a single-byte range
 	count              int
 	served             Served
 	watch              func(Served)
@@ -73,6 +76,80 @@ type Handle struct {
 	probes             bool   // the speaker fetches a clip once before it plays it
 	stray              func() // told when a speaker comes for the clip again once it is over
 	strayAt            time.Time
+}
+
+// Playback belongs to one speaker. A run can have several URLs (routes,
+// seeks and resumes). Keep the previous confirmed run for late retries.
+type Playback struct {
+	mu                                  sync.Mutex
+	confirmed, previous, expiredThrough int64
+}
+
+type playbackBinding struct {
+	speaker *Playback
+	runID   int64
+}
+
+func (b *playbackBinding) replaced() (int64, bool) {
+	if b == nil {
+		return 0, false
+	}
+	p := b.speaker
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	// Only confirmed pushes may resume across a sleep deadline.
+	return p.confirmed, b.runID < p.previous ||
+		b.runID <= p.expiredThrough && b.runID != p.confirmed && b.runID != p.previous
+}
+
+// ExpirePending also covers earlier unconfirmed pushes and routes bound late.
+func (p *Playback) ExpirePending(runID int64) {
+	p.mu.Lock()
+	p.expiredThrough = max(p.expiredThrough, runID)
+	p.mu.Unlock()
+}
+
+// Confirm and expiry must agree even if the last status read finishes late.
+func (p *Playback) Confirm(runID int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if runID > max(p.confirmed, p.expiredThrough) {
+		p.previous, p.confirmed = p.confirmed, runID
+	}
+}
+
+// Bind associates an issued address with a push, never a library preload.
+func (h *Handle) Bind(p *Playback, runID int64) {
+	h.mu.Lock()
+	h.binding = &playbackBinding{p, runID}
+	h.mu.Unlock()
+}
+
+// Transfer records a single response during the play guard. Bytes excludes
+// the range offset and error bodies. Expected is this range's size, not the file's.
+type Transfer struct {
+	Start, End             time.Time
+	Code                   int
+	Bytes, Expected, Total int64
+	Probe, Interrupted     bool
+	MediaType              string
+}
+
+func (h *Handle) BeginGuard() {
+	h.mu.Lock()
+	h.transfers = []*Transfer{}
+	h.mu.Unlock()
+}
+
+func (h *Handle) EndGuard() []Transfer {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var out []Transfer
+	for _, t := range h.transfers {
+		out = append(out, *t)
+	}
+	h.transfers = nil
+	return out
 }
 
 // Served is how much of a stream the speaker took so far.
@@ -92,6 +169,12 @@ func (h *Handle) Watch(f func(Served)) {
 
 // counter reports what passes through a response.
 type counter struct {
+	binding         *playbackBinding
+	head, byteRange bool
+	skip, blocked   bool
+	transfer        *Transfer
+	writeFailed     bool
+	replay          func() bool // delayed until a possible byte probe returns real audio
 	http.ResponseWriter
 	h                                    *Handle
 	last                                 time.Time
@@ -102,21 +185,57 @@ func (c *counter) Unwrap() http.ResponseWriter { return c.ResponseWriter }
 
 func (c *counter) WriteHeader(code int) {
 	h := c.h
-	h.mu.Lock()
 	var from, to, total int64
-	if _, err := fmt.Sscanf(c.Header().Get("Content-Range"), "bytes %d-%d/%d", &from, &to, &total); err == nil {
+	_, rangeErr := fmt.Sscanf(c.Header().Get("Content-Range"), "bytes %d-%d/%d", &from, &to, &total)
+	single := rangeErr == nil && from == to || c.Header().Get("Content-Length") == "1"
+	probe := c.head || c.byteRange && code == http.StatusPartialContent && single
+	audio := !probe && (code == http.StatusOK || code == http.StatusPartialContent)
+	if audio && c.replay != nil && !c.replay() {
+		c.blocked = true
+		return
+	}
+	defer c.ResponseWriter.WriteHeader(code)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if t := c.transfer; t != nil {
+		t.Code, t.Probe = code, probe
+		t.MediaType, _, _ = strings.Cut(c.Header().Get("Content-Type"), ";")
+		if rangeErr == nil {
+			t.Total, t.Expected = total, to-from+1
+		} else if code == http.StatusOK {
+			t.Expected, _ = strconv.ParseInt(c.Header().Get("Content-Length"), 10, 64)
+			t.Total = t.Expected
+		}
+	}
+	// Until the first transfer, watch relies on the original incomplete
+	// probe record when the speaker reports playing before it takes audio.
+	if audio && h.it != nil && !h.it.speech {
+		h.transferred = true
+	}
+	if probe && h.transferred {
+		c.skip = true
+		return
+	}
+	if rangeErr == nil {
 		h.served.Bytes, h.served.Total = from, total
 		c.speechStart, c.speechSize = from, total
 	} else if n, err := strconv.ParseInt(c.Header().Get("Content-Length"), 10, 64); err == nil && code == http.StatusOK {
 		h.served.Bytes, h.served.Total = 0, n
 		c.speechSize = n
+	} else if c.byteRange && code == http.StatusOK && !c.head {
+		// A source can ignore Range and stream the whole song without a length.
+		h.served.Bytes, h.served.Total = 0, 0
 	}
-	h.mu.Unlock()
-	c.ResponseWriter.WriteHeader(code)
 }
 
 func (c *counter) Write(b []byte) (int, error) {
+	if _, replaced := c.binding.replaced(); c.blocked || replaced {
+		return 0, errors.New("音频已替换")
+	}
 	n, err := c.ResponseWriter.Write(b)
+	if err != nil {
+		c.writeFailed = true
+	}
 	c.add(int64(n), false)
 	return n, err
 }
@@ -124,6 +243,19 @@ func (c *counter) Write(b []byte) (int, error) {
 func (c *counter) add(n int64, done bool) {
 	h := c.h
 	h.mu.Lock()
+	if t := c.transfer; t != nil {
+		if t.Code == 200 || t.Code == 206 {
+			t.Bytes += n
+		}
+		if done {
+			t.End = time.Now()
+			t.Interrupted = !t.Probe && (c.writeFailed || t.Bytes < t.Expected)
+		}
+	}
+	if c.skip || c.blocked {
+		h.mu.Unlock()
+		return
+	}
 	h.served.Bytes += n
 	c.speechBytes += n
 	if h.it != nil && h.it.speech && c.speechSize > 0 && c.speechStart <= h.speechCovered {
@@ -243,7 +375,7 @@ func (h *Handle) First() (Fetch, int) {
 
 type item struct {
 	media     *media.Representation
-	wma       *wmaCopy // converted MP3 only
+	compat    *compatCopy // converted MP3 only
 	h         *Handle
 	path      string // file on disk, or
 	open      Opener // remote audio, or
@@ -294,23 +426,27 @@ type Server struct {
 	// has no such song.
 	Remote         func(rel string) (Opener, string)
 	RemotePrefixes []string
-	// WMAFile identifies the exact original, including the library account.
+	// RetryRemote can recheck a temporarily unavailable server if no copy is ready.
+	// Only automatic continuation uses it, once per change of song.
+	RetryRemote func(rel string) Opener
+	// OriginalFile identifies the exact original, including the library account.
 	// An empty version from a configured resolver means it is no longer available.
-	WMAFile func(rel string) WMAFile
+	OriginalFile func(rel string) OriginalFile
 	// MP3 converts lossless songs for speakers that ask for it, and keeps what it converted.
 	// Without ffmpeg (MP3.FFmpeg ""), only the music servers' songs convert, by Transcode.
 	MP3 *MP3
 	// OriginalOnly excludes files whose upstream transcode would play a wrong cut.
 	OriginalOnly func(rel string) bool
+	CanTranscode func(rel string) bool // an available server for this particular file
 	// Transcode has a music server convert one of its songs (a Remote name) to MP3 at kbps,
 	// written to w.
 	Transcode func(ctx context.Context, rel string, kbps int, w io.Writer) error
 
-	mu       sync.Mutex
-	items    map[string]*item
-	wmaScope string // instance-local when no library version resolver is installed
-	indexes  indexes
-	tails    tails
+	mu        sync.Mutex
+	items     map[string]*item
+	copyScope string // instance-local when no library version resolver is installed
+	indexes   indexes
+	tails     tails
 
 	toneOnce       sync.Once
 	tone           []byte
@@ -595,6 +731,11 @@ func proxied(open Opener, label string, d time.Duration) *item {
 	return &item{h: &Handle{Label: label, Duration: d}, open: open, ctype: "audio/mpeg"}
 }
 
+// CanDelegate follows the remote MP3 path for this particular song.
+func (s *Server) CanDelegate(rel string) bool {
+	return s.remote(rel) && s.Transcode != nil && (s.OriginalOnly == nil || !s.OriginalOnly(rel)) && (s.CanTranscode == nil || s.CanTranscode(rel))
+}
+
 // remote reports whether a song is a music server's rather than a file.
 func (s *Server) remote(rel string) bool {
 	if s.Remote == nil {
@@ -640,6 +781,9 @@ func (s *Server) song(rel, label string, d time.Duration) (*item, string, error)
 			// Some servers label the original audio/mpeg. The URL and the
 			// Content-Type must describe the same bytes, including on ranges.
 			return &item{h: &Handle{Label: label, Duration: d}, open: open, ctype: wmaType, fixedType: true}, ".wma", nil
+		}
+		if mime := audio.OriginalType(ext); mime != "" {
+			return &item{h: &Handle{Label: label, Duration: d}, open: open, ctype: mime, fixedType: true}, ext, nil
 		}
 		ctype := audioTypes[ext]
 		if ctype == "" {
@@ -690,6 +834,9 @@ func (s *Server) heard(w http.ResponseWriter, r *http.Request, it *item, key str
 // Openable reports whether a song can be opened right now.
 func (s *Server) Openable(rel string) bool {
 	if m := s.representation(rel); m != nil {
+		if m.Prepare != nil {
+			return true
+		}
 		if m.Size <= 0 || m.Duration <= 0 {
 			return false
 		}
@@ -706,17 +853,9 @@ func (s *Server) Openable(rel string) bool {
 	}
 	if s.remote(rel) {
 		open, _ := s.Remote(rel)
-		if open == nil {
-			return false
-		}
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()
-		resp, err := open(ctx, "bytes=0-0")
-		if err != nil {
-			return false
-		}
-		resp.Body.Close()
-		return true
+		return probe(ctx, open) == nil
 	}
 	p, err := s.localPath(rel)
 	if err != nil {
@@ -732,6 +871,50 @@ func (s *Server) Openable(rel string) bool {
 	}
 	f.Close()
 	return true
+}
+
+// NextProbe shares the remote lookup time and a single chance to recheck
+// a cooling server across the candidates for one change of song.
+func (s *Server) NextProbe(ctx context.Context, wait, budget time.Duration) func(string) error {
+	retry := s.RetryRemote
+	return func(rel string) error {
+		if !s.remote(rel) || s.representation(rel) != nil {
+			if !s.Openable(rel) {
+				return errors.New("曲库文件无法打开")
+			}
+			return nil
+		}
+		if budget <= 0 {
+			return context.DeadlineExceeded
+		}
+		open, _ := s.Remote(rel)
+		if open == nil && retry != nil {
+			if open = retry(rel); open != nil {
+				retry = nil
+			}
+		}
+		start := time.Now()
+		c, cancel := context.WithTimeout(ctx, min(wait, budget))
+		err := probe(c, open)
+		cancel()
+		budget -= time.Since(start)
+		return err
+	}
+}
+
+func probe(ctx context.Context, open Opener) error {
+	if open == nil {
+		return errors.New("曲库服务器里没有这首歌，或者没连上")
+	}
+	resp, err := open(ctx, "bytes=0-0")
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return errors.New(withoutAddress(err))
+	}
+	resp.Body.Close()
+	return nil
 }
 
 // File registers a file below the music directory. rel must stay inside it.
@@ -774,6 +957,8 @@ func (s *Server) file(rel, label string) (*item, string, error) {
 	ctype := mime.TypeByExtension(ext)
 	if ext == ".wma" {
 		ctype = wmaType
+	} else if typ := audio.OriginalType(ext); typ != "" {
+		ctype = typ
 	} else if ctype == "" {
 		ctype = audioTypes[ext]
 	}
@@ -888,11 +1073,28 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, it *item) {
 	rng := r.Header.Get("Range")
 	now := time.Now()
 	var replay chan struct{}
+	var checkByte bool
 	h.mu.Lock()
-	if h.count == 0 {
-		h.first = Fetch{At: now, Remote: remoteIP(r), Range: rng}
-		close(h.fetched)
-	} else if fromStart(rng) && now.Sub(h.speechOriginLocked()) >= h.restartGap() && (!it.speech || (h.speechDelivered && !h.speechProbePending)) {
+	binding := h.binding
+	c := &counter{ResponseWriter: w, h: h, binding: binding, head: r.Method == http.MethodHead}
+	if span, ok := strings.CutPrefix(strings.ReplaceAll(rng, " ", ""), "bytes="); ok && !it.here && !it.speech {
+		a, b, bounded := strings.Cut(span, "-")
+		c.byteRange = span == "-1" || bounded && a != "" && a == b
+	}
+	gone := func(current int64) {
+		if s.Log != nil {
+			s.Log.Info("音频　旧播放已替换", "原记录", binding.runID, "新记录", current, "方式", r.Method)
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Del("Content-Length")
+		c.ResponseWriter.WriteHeader(http.StatusGone)
+	}
+	if current, replaced := binding.replaced(); replaced {
+		h.mu.Unlock()
+		gone(current)
+		return
+	}
+	restartLocked := func() {
 		select {
 		case <-h.restarted:
 		default:
@@ -902,25 +1104,60 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, it *item) {
 			replay = h.hold
 		}
 	}
+	if h.count == 0 {
+		h.first = Fetch{At: now, Remote: remoteIP(r), Range: rng}
+		close(h.fetched)
+	} else if fromStart(rng) && now.Sub(h.speechOriginLocked()) >= h.restartGap() && (!it.speech || (h.speechDelivered && !h.speechProbePending)) {
+		switch {
+		case h.transferred && c.head:
+			// HEAD has no audio to replay.
+		case h.transferred && c.byteRange:
+			checkByte = true // the source might ignore Range
+		default:
+			restartLocked()
+		}
+	}
 	h.count++
+	if h.transfers != nil {
+		c.transfer = &Transfer{Start: now}
+		h.transfers = append(h.transfers, c.transfer)
+	}
 	n, since := h.count, now.Sub(h.first.At)
 	h.mu.Unlock()
 	if s.Log != nil && !it.here {
 		s.Log.Info("音频　音箱来取", "音频", h.Label, "第几次", n, "投放后ms", since.Milliseconds(), "方式", r.Method, "范围", rng, "来自", remoteIP(r))
 	}
-	if replay != nil {
+	waitReplay := func() bool {
+		if replay == nil {
+			return true
+		}
 		wait := time.NewTimer(replayHold)
 		select {
 		case <-replay:
 			wait.Stop()
 		case <-r.Context().Done():
 			wait.Stop()
-			return
+			return false
 		case <-wait.C:
 			if s.Log != nil {
 				s.Log.Info("音频　放完后又来取，没等到下一首，照常给", "音频", h.Label)
 			}
 		}
+		if current, replaced := binding.replaced(); replaced {
+			gone(current)
+			return false
+		}
+		return true
+	}
+	if checkByte {
+		c.replay = func() bool {
+			h.mu.Lock()
+			restartLocked()
+			h.mu.Unlock()
+			return waitReplay()
+		}
+	} else if !waitReplay() {
+		return
 	}
 
 	// Audio outlives the server's general write timeout; radio has no end of its own.
@@ -933,7 +1170,6 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, it *item) {
 		w.Header().Set("Content-Type", it.ctype)
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	c := &counter{ResponseWriter: w, h: h}
 	defer c.add(0, true)
 	w = c
 	if it.media != nil {
@@ -958,8 +1194,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, it *item) {
 		return
 	}
 	defer f.Close()
-	if it.wma != nil {
-		etag, err := it.wma.etag(f)
+	if it.compat != nil {
+		etag, err := it.compat.etag(f)
 		if err != nil {
 			http.Error(w, "unavailable", http.StatusBadGateway)
 			return
@@ -1061,6 +1297,11 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request, it *item) {
 			body = st
 		}
 		n, err := io.Copy(w, body)
+		if err != nil {
+			if c, ok := w.(*counter); ok {
+				c.writeFailed = true
+			}
+		}
 		if err != nil && st != nil && st.spent && it.tail != "" && st.end == st.total {
 			s.tails.remember(it.tail, st.off, st.total)
 		}

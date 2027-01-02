@@ -21,7 +21,7 @@ export const panels = {
   move: (w, h, p) => lines([['M3U8　JSON', p.ink], ['CSV　TXT', p.sub]], 24, h / 2 - 8, 56, 42),
   cast: (w, h, p) => lines([['DLNA', p.ink], ['Chromecast', p.sub]], 24, h / 2 - 8, 56, 46),
   story: (w, h, p) => T('对小爱说', 24, h / 2 - 48, 14, 400, p.sub) + lines([['播放睡前', p.ink], ['故事歌单', p.ink]], 24, h / 2 + 4, 52, 42),
-  family: (w, h, p) => table([['曲库、收藏、歌单', '全家共用'], ['系统设置', '只有管理员能改'], ['音乐闹钟', '按人和音箱授权']], 24, h / 2 - 78, w - 48, 52, p),
+  family: (w, h, p) => table([['曲库、收藏、歌单', '全家共用'], ['服务器设置', '只有管理员能改'], ['音乐闹钟', '按人和音箱授权']], 24, h / 2 - 78, w - 48, 52, p),
   alarm: (w, h, p) => lines([['法定工作日', p.ink], ['休息日', p.sub], ['每周的某几天', p.sub]], 24, h / 2 - 34, 48, 34),
   intercom: (w, h, p) => T('「吃饭了」', w / 2, mid(h / 2, 68), 68, 680, p.ink, 'middle'),
   home: (w, h, p, m) => m
@@ -59,11 +59,11 @@ export function topology(p, m) {
     return [358, y3 + b + 44, block('谁来发号施令', who, 0) + arrow(179, a + 10, 0, 24, p) + block('歌从哪里来', from, y1) + arrow(179, y1 + a + 10, 0, 24, p) +
       hub(0, y2, 358, H, 3, p) + arrow(179, y2 + H + 10, 0, 24, p) + block('声音落在哪里', to, y3) + T(foot, 179, y3 + b + 32, 14.5, 480, p.out, 'middle')]
   }
-  const L = 4, top = 124, y = top + 40, h = 356
+  const top = 124, y = top + 40, h = 356
   const col = (name, rows, x, w) => box(x, y, w, h, p.fill) + T(name, x + 18, y + 34, 16, 640, p.ink) +
     rows.map((r, i) => { const rh = (h - 60) / rows.length, ry = y + 52 + i * rh; return hair(x + 18, ry, w - 36, p) + pair(r, x + 18, ry + rh / 2 - 5, p, 14) }).join('')
-  return [824, y + h + 48, box(L, 0, 816, top, p.fill) + T('谁来发号施令', L + 18, 34, 16, 640, p.ink) + hair(L + 18, 52, 780, p) +
-    who.map((r, i) => pair(r, L + 18 + i * 199, 82, p, 14)).join('') + arrow(412, top + 8, 0, 24, p) +
-    col('歌从哪里来', from, L, 230) + arrow(242, y + h / 2, 24, 0, p) + hub(274, y, 276, h, 3, p) + arrow(558, y + h / 2, 24, 0, p) + col('声音落在哪里', to, 590, 230) +
-    T(foot, 412, y + h + 36, 14.5, 480, p.sub, 'middle')]
+  return [816, y + h + 48, box(0, 0, 816, top, p.fill) + T('谁来发号施令', 18, 34, 16, 640, p.ink) + hair(18, 52, 780, p) +
+    who.map((r, i) => pair(r, 18 + i * 199, 82, p, 14)).join('') + arrow(408, top + 8, 0, 24, p) +
+    col('歌从哪里来', from, 0, 230) + arrow(238, y + h / 2, 24, 0, p) + hub(270, y, 276, h, 3, p) + arrow(554, y + h / 2, 24, 0, p) + col('声音落在哪里', to, 586, 230) +
+    T(foot, 408, y + h + 36, 14.5, 480, p.sub, 'middle')]
 }

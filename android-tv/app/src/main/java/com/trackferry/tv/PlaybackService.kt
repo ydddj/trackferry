@@ -1,5 +1,7 @@
 package com.trackferry.tv
 
+import com.trackferry.audio.noAudioReason
+import com.trackferry.audio.LocalFormats
 import android.app.ActivityManager
 import android.content.Intent
 import android.media.session.MediaSessionManager
@@ -10,6 +12,7 @@ import androidx.media3.common.C
 import androidx.media3.common.Player
 import androidx.media3.common.MediaItem
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import com.trackferry.audio.MusicExtractors
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.CoroutineScope
@@ -31,6 +34,8 @@ import androidx.media3.session.MediaSessionService
 class PlaybackService : MediaSessionService() {
     companion object {
         // Activity and service share a process. Large catalogs stay out of Binder bundles.
+        // The session controller may receive a serialized exception without the HTTP body.
+        internal val refusals = kotlinx.coroutines.flow.MutableSharedFlow<String>(extraBufferCapacity = 1)
         internal var playCatalog: ((List<NasTrack>, Int, Boolean, ListeningQueue?, Long) -> Boolean)? = null
             private set
         internal var stopPlayback: (() -> Unit)? = null
@@ -99,6 +104,7 @@ class PlaybackService : MediaSessionService() {
                 val media = tracks.map { it.mediaItem(true) }
                 player.setMediaItems(media, index, position)
                 player.startMode(if (listening?.ordered == true) "order" else if (listening?.shuffled == true) "shuffle" else player.modeName())
+                listening?.let { showQueueSize(it.total, tracks.size) }
                 remote?.setContinuation(goesOn, listening?.title.orEmpty(), listening?.playlist.orEmpty(), System.currentTimeMillis())
                 player.prepare()
                 player.play()
@@ -111,9 +117,9 @@ class PlaybackService : MediaSessionService() {
         carReady = CarMode.offered.value
         val built = ExoPlayer.Builder(this, SoundRenderers(this))
             .apply {
-                val media = DefaultMediaSourceFactory(this@PlaybackService)
-                media.setDataSourceFactory { ahead.source() }
-                if (carReady) media.setLoadErrorHandlingPolicy(CarRetry())
+                val media = DefaultMediaSourceFactory(this@PlaybackService, MusicExtractors())
+                media.setDataSourceFactory { LocalFormats.wrap(ahead.source()) }
+                media.setLoadErrorHandlingPolicy(CarRetry())
                 setMediaSourceFactory(media)
                 val memory = getSystemService(ACTIVITY_SERVICE) as ActivityManager
                 setLoadControl(ModeLoadControl(carLoadControl(this@PlaybackService),
@@ -126,6 +132,10 @@ class PlaybackService : MediaSessionService() {
         TvOrder.keepListOrder(built)
         built.addListener(object : Player.Listener {
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) = built.refreshRates()
+            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                error.noAudioReason()?.let { refusals.tryEmit(it) }
+                if (!CarMode.on.value && LocalFormats.failed(error)) built.retryCompatible(error)
+            }
             override fun onPositionDiscontinuity(old: Player.PositionInfo, new: Player.PositionInfo, reason: Int) {
                 if (reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION) {
                     val last = old.mediaItemIndex
@@ -269,4 +279,31 @@ class PlaybackService : MediaSessionService() {
                 .build()
         }
     }
+}
+
+internal val android.net.Uri.compatibleOnly: Boolean
+    get() = host == "trackferry.invalid" && getQueryParameter("compat") == "1"
+
+/** 失败的可能是待播窗口。只换失败的那一项，保留当前曲进度和播放意愿。 */
+@androidx.annotation.OptIn(UnstableApi::class)
+internal fun Player.retryCompatible(error: androidx.media3.common.PlaybackException): Boolean {
+    val uid = (error as? androidx.media3.exoplayer.ExoPlaybackException)?.mediaPeriodId?.periodUid
+    val timeline = currentTimeline
+    val index = if (uid == null) currentMediaItemIndex else {
+        val period = timeline.getIndexOfPeriod(uid)
+        if (period < 0) return false
+        timeline.getPeriod(period, androidx.media3.common.Timeline.Period()).windowIndex
+    }
+    if (index !in 0 until mediaItemCount) return false
+    val item = getMediaItemAt(index)
+    val uri = item.localConfiguration?.uri ?: return false
+    if (item.identity?.toLongOrNull() == null || uri.compatibleOnly) return false
+    val current = currentMediaItemIndex
+    val position = currentPosition.coerceAtLeast(0L)
+    val compatible = uri.buildUpon().appendQueryParameter("compat", "1").build()
+    replaceMediaItem(index, item.buildUpon().setUri(compatible).build())
+    seekTo(current, position)
+    // Offline driver advances past this entry if the server copy has not been stored.
+    if (index != current || !CarMode.on.value || !CarNet.offline.value || CarStore.playable(compatible)) prepare()
+    return true
 }

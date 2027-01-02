@@ -20,6 +20,7 @@ import (
 	"trackferry/funding"
 	"trackferry/internal/cast"
 	"trackferry/internal/comments"
+	"trackferry/internal/diagnosis"
 	"trackferry/internal/fill"
 	"trackferry/internal/netcover"
 
@@ -129,6 +130,7 @@ type Server struct {
 	xmLimiter *auth.Limiter
 	fnLimiter *auth.Limiter // same for 飞牛音乐
 
+	nonMusicMu    sync.Mutex // 串行化旧客户端读改写、配置恢复和解析器更新
 	setupMu       sync.Mutex
 	setupShown    time.Time
 	clientTouchMu sync.Mutex
@@ -399,6 +401,8 @@ func (s *Server) Handler() http.Handler {
 	if s.Engine != nil {
 		member("POST /api/devices/{id}/control", s.control)
 		member("GET /api/devices/{id}/control", s.controlState)
+		member("GET /api/devices/{id}/sleep-timer", s.speakerSleep)
+		member("POST /api/devices/{id}/sleep-timer", s.speakerSleep)
 	}
 	if s.Stream != nil {
 		admin("GET /api/push/settings", s.pushSettings)
@@ -1093,6 +1097,10 @@ func xiaomiError(w http.ResponseWriter, err error) {
 		xiaomi.KindExpired:  "二维码已过期，请刷新",
 		xiaomi.KindAuth:     "小米登录已失效，请重新扫码",
 	}[kind]
+	if kind == xiaomi.KindAuth {
+		writeProblem(w, 502, "xiaomi_auth", msg, diagnosis.Login("小米接口返回认证错误 auth。"))
+		return
+	}
 	writeJSON(w, http.StatusBadGateway, map[string]string{"error": "xiaomi_" + kind, "message": msg, "detail": err.Error()})
 }
 
@@ -1532,7 +1540,20 @@ func writeError(w http.ResponseWriter, code int, kind, msg string) {
 		logErr("内部错误", "", msg)
 		msg = "TrackFerry 出了点问题，再试一次；还不行就看看日志"
 	}
-	writeJSON(w, code, map[string]string{"error": kind, "message": msg})
+	switch kind {
+	case "not_linked":
+		writeProblem(w, code, kind, msg, diagnosis.Login("本次请求没有关联小米账号。"))
+	case "no_public_url":
+		writeProblem(w, code, kind, msg, diagnosis.New("A00", "音箱没有取歌地址，未发出播放指令。", "已配置的取歌地址为 0 个。", "在「设置 → 小爱音箱 → 音箱取歌地址」选「填入本机局域网地址」，点「保存并试一下」。", "address", "去填取歌地址"))
+	case "no_ffmpeg":
+		writeProblem(w, code, kind, msg, diagnosis.NoConverter())
+	default:
+		writeJSON(w, code, map[string]string{"error": kind, "message": msg})
+	}
+}
+
+func writeProblem(w http.ResponseWriter, code int, kind, msg string, d *diagnosis.Report) {
+	writeJSON(w, code, map[string]any{"error": kind, "message": msg, "diagnosis": d})
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

@@ -62,6 +62,18 @@ scripts/verify.sh
 
 测试只用本地假服务，不得连真实的小米、飞牛、Navidrome、Jellyfin、Emby、Subsonic、在线平台或音箱。测试写行为，不写文案、实现细节和演示数据的数量。
 
+## 改一处要一起改的地方
+
+| 改了什么 | 必须一起改 |
+| --- | --- |
+| 客户端接口 `/api/client/v1/*` | `docs/openapi-client-v1.yaml`、`docs/api.md`、`native-core`、安卓 `network/ClientApiService.kt`、Windows `Data/HttpTrackFerryApiClient.cs` |
+| 电视接口 | `docs/api.md`、`android-tv` 的 `TvClient.kt` |
+| 播放列表规则（随机、接下来、每页多少首） | 只改 `design/list-rules.json`，再运行 `python3 design/generate_list_rules.py` |
+| 颜色、尺寸、字号 | 只改 `design/tokens.json`，再运行 `python3 design/generate.py` |
+| 音源的名字、图标、归类 | 网页 `web/src/route.ts`、安卓 `core/SourceCatalog.kt`、电视 `TvSources.kt`、Windows `Models/SourceNames.cs` |
+| 选路、音质、权限、队列、歌词时间轴 | 先在 `native-core/testdata/` 加用例，再改 Rust 和各端调用 |
+| 网页布局或外观 | `scripts/verify.sh --accept-ui` 一次更新全部界面基准，逐张看过；安卓跟到 `SpecParityTest` 通过 |
+
 ## 跨端契约检查
 
 安卓和 Windows 共用 Rust 核心，`scripts/check-native.sh` 保证几边对得上：
@@ -124,7 +136,16 @@ Pull Request 的标题和说明遵循同样的语言、换行与署名规则。
 
 ## 不进仓库的东西
 
-凭据、真实对话、家庭地址、设备标识、音频地址，以及开发方案、审查报告、交接记录这类过程文件，都放 `.private/`；运行数据在 `data/`。两者都被忽略。`docs/` 只写现状。完整的划分见 [AGENTS.md](AGENTS.md#四什么能进仓库)。
+凭据、真实对话、家庭地址、设备标识、音频地址，以及开发方案、审查报告、交接记录这类过程文件，都放 `.private/`；运行数据在 `data/`。两者都被忽略。`docs/` 只写现状。
+
+| 进仓库 | 不进仓库，放 `.private/` | 哪里都不留 |
+| --- | --- | --- |
+| 源码、测试、生成脚本和它生成的代码 | 密钥、证书、令牌、账号 | 构建产物和安装包：在 `dist/`，由脚本生成 |
+| 给用户和贡献者看的现状说明 | 开发方案、审查报告、交接记录、进度 | 临时文件、试编目录：用完就删 |
+| 脱敏的文档截图、虚构的测试样例 | 家里的地址、域名、机器名、部署目录 | |
+| 设计基准、共享用例 | 真实对话、日志、诊断包、设备标识、音频地址 | |
+
+提交钩子会拦密钥、安装包、日志和超过 3 MB 的文件。
 
 想让钩子拦住自己家的域名、地址或机器名，把它们一行一个写进 `.private/denylist.txt`。`scripts/check-private.sh` 可以随时查整个仓库。
 

@@ -22,6 +22,8 @@ public sealed partial class MainWindow
         var signedIn = _services.LiveApiClient is not null && LoginGateHost.Visibility != Visibility.Visible;
         var required = signedIn && _services.RouteManager.MinClientProtocol > 1;
         NativeUpdateGate.Visibility = required ? Visibility.Visible : Visibility.Collapsed;
+        if (required) ArtworkLayer.Visibility = Visibility.Collapsed;
+        else QueueArtworkLayout();
         if (required)
         {
             var p = _services.ThemeManager.CurrentPalette;
@@ -50,7 +52,7 @@ public sealed partial class MainWindow
 
     private async void OnNativeUpdateReminderClick(object sender, RoutedEventArgs e)
     {
-        if (_reminderIsServer) NavigateToSection("settings");
+        if (_reminderIsServer) NavigateToSection("console", "settings:update");
         else await ShowAppUpdateAsync();
     }
 
@@ -158,7 +160,7 @@ public sealed partial class MainWindow
         proxy.Click += (_, _) =>
         {
             dialog.Hide();
-            NavigateToSection("settings");
+            NavigateToSection("console", "settings:update-proxy");
         };
         var expanded = false;
         expand.Click += (_, _) => { expanded = !expanded; Render(); };
@@ -231,7 +233,7 @@ public sealed partial class MainWindow
         if (NativeAppUpdater.ReadRestorePoint() is not { } state) return;
         if (!relaunched || state.Version != NativeAppUpdater.InstalledVersion)
         {
-            ShowToast("上次更新没有完成，打开设置的「版本与更新」可以重试。");
+            ShowToast("上次更新没有完成，可在「设置 → 关于 → 版本与更新」重试。");
             return;
         }
         if (state.Width > 0 && state.Height > 0)
@@ -250,7 +252,7 @@ public sealed partial class MainWindow
             catch (Exception e) when (e is IOException or InvalidDataException) { ShowToast("新版已安装，播放队列暂时无法恢复。"); }
         }
         NativeAppUpdater.CompleteRestore();
-        ShowToast($"已更新到 {state.Version}");
+        if (!_services.PlaybackStore.ShowingOfflineHint) ShowToast($"已更新到 {state.Version}");
     }
 
     internal static void RenderUpdateMarkdown(TextBlock output, string source, int lineLimit = int.MaxValue)

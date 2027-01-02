@@ -420,7 +420,7 @@ const checks = {
     await page.getByRole('button', { name: '关闭 MV' }).click();
     await closed(page);
     for (const end = Date.now() + 4000; !state.calls.some(([, p]) => p.endsWith('/control')) && Date.now() < end;) await page.waitForTimeout(30);
-    assert.deepEqual(state.calls.filter(([, p]) => p.endsWith('/control')).map(([, , b]) => b.action), ['play']);
+    assert.deepEqual(state.calls.filter(([, p]) => p.endsWith('/control')).map(([, , b]) => [b.action, b.run_id]), [['play', 10]]);
     await close();
   },
   async 管理员改配() {
@@ -461,6 +461,28 @@ const checks = {
     assert.deepEqual(state.calls.at(-1), ['PUT', '/api/mv/folders', { folders: ['/clips', '/music'] }]);
     if (process.argv[3]) await t.page.screenshot({ path: `${process.argv[3]}/set-folders.png` });
     await t.close();
+  },
+  async MV文件夹读目录时保留手填的路径() {
+    const { page, close } = await open('#/account'), card = page.locator('#set-mv');
+    const path = page.getByLabel('文件夹路径'), browse = '**/api/library/folder/browse?*';
+    const root = Promise.withResolvers(), child = Promise.withResolvers();
+    await page.route(browse, async (route) => {
+      const dir = new URL(route.request().url()).searchParams.get('dir');
+      return route.fulfill(await (dir ? child : root).promise);
+    });
+    await card.getByRole('button', { name: 'MV 文件夹' }).first().click();
+    await Promise.all([page.waitForRequest(browse), card.getByRole('button', { name: '添加文件夹' }).click()]);
+    await path.fill('/music');
+    root.resolve({ json: { dir: '', parent: '', authorized: [], dirs: [{ name: '现场', path: '/live' }] } });
+    const pick = page.getByRole('button', { name: '现场', exact: true });
+    await pick.waitFor();
+    assert.equal(await path.inputValue(), '/music');
+    await Promise.all([page.waitForRequest(browse), pick.click()]);
+    await path.fill('/clips');
+    child.resolve({ status: 403, json: { error: 'denied', message: '不能读取' } });
+    await page.locator('.fold-sheet').getByRole('alert').waitFor();
+    assert.equal(await path.inputValue(), '/clips');
+    await close();
   },
   async MV文件夹从授权目录进入再返回() {
     const t = await open('#/account'), card = t.page.locator('#set-mv');
@@ -735,6 +757,7 @@ const checks = {
     await closed(t.page);
     await t.page.waitForTimeout(400);
     assert.deepEqual(sent('/control'), ['next']);
+    assert.equal(state.calls.find(([, p]) => p.endsWith('/control'))[2].run_id, 10);
     assert.equal(await t.page.getByText(/没能接着放/).count(), 0);
     await t.close();
   },

@@ -948,6 +948,19 @@ class ClientApiService(
             }
         }
 
+    /** 返回 true 表示本次播放不用再报。旧服务没有这个接口，播放照常。 */
+    internal suspend fun reportOnlineProgress(
+        baseUrl: String, token: String, key: String, play: Long, positionMs: Long,
+    ): Boolean = withContext(Dispatchers.IO) {
+        val payload = JSONObject().put("online", key).put("play", play).put("position_ms", positionMs)
+        val req = authorizedBuilder("${baseUrl.trimEnd('/')}/api/client/v1/online/progress", token)
+            .put(payload.toString().toRequestBody(jsonMediaType)).build()
+        baseClient.newCall(req).execute().use { resp ->
+            resp.code == 404 || resp.code == 405 ||
+                resp.isSuccessful && JSONObject(resp.body?.string().orEmpty()).optBoolean("done")
+        }
+    }
+
     suspend fun reportPlaylistProgress(
         baseUrl: String,
         token: String,
@@ -1451,67 +1464,59 @@ class ClientApiService(
         token: String,
         deviceId: String,
         runId: Long,
+        expectedSleepRevision: String? = null,
     ): Result<Boolean> = withContext(Dispatchers.IO) {
         runCatching {
-            val bodyJson = JSONObject().put("run_id", runId).toString()
+            val bodyJson = JSONObject().put("run_id", runId).apply {
+                if (expectedSleepRevision != null) put("expected_sleep_revision", expectedSleepRevision)
+            }.toString()
+            val payload = bodyJson.toRequestBody(jsonMediaType)
             val req = authorizedBuilder("${baseUrl.trimEnd('/')}/api/devices/${encodePath(deviceId)}/handoff/pause", token)
                 .header("X-Requested-With", "trackferry")
-                .post(bodyJson.toRequestBody(jsonMediaType))
+                .post(if (expectedSleepRevision == null) payload else payload.oneShot())
                 .build()
-            baseClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) error(extractErrorMessage(resp.body?.string().orEmpty(), "暂停源音箱失败：HTTP ${resp.code}"))
+            val client = if (expectedSleepRevision == null) baseClient else
+                baseClient.newBuilder().followRedirects(false).retryOnConnectionFailure(false).build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val body = resp.body?.string().orEmpty()
+                    if (expectedSleepRevision != null) throw parseAdminApiException(resp.code, body)
+                    error(extractErrorMessage(body, "暂停源音箱失败：HTTP ${resp.code}"))
+                }
                 true
             }
         }
     }
 
-    /** 向小爱音箱推送并等待服务端确认音箱真正响起来（最长等 18s，对齐网页 `POST /api/devices/{id}/handoff`）。 */
-    suspend fun speakerHandoffReceive(
-        baseUrl: String,
-        token: String,
-        deviceId: String,
-        payload: HandoffPayload,
+    /** 短队列沿用音箱专用入口或客户端接力入口，确认回执留给调用方按本次播放编号撤回。 */
+    suspend fun handoff(
+        baseUrl: String, token: String, payload: HandoffPayload, directSpeaker: Boolean = false,
+        confirmed: (JSONObject) -> Unit = {},
     ): Result<Boolean> = withContext(Dispatchers.IO) {
         runCatching {
-            val json = buildHandoffBodyJson(payload, includeTarget = false)
-            val handoffClient = baseClient.newBuilder()
-                .readTimeout(25, TimeUnit.SECONDS)
-                .callTimeout(28, TimeUnit.SECONDS)
+            val path = if (directSpeaker) "/api/devices/${encodePath(payload.targetId)}/handoff" else "/api/client/v1/handoff"
+            val json = buildHandoffBodyJson(payload, includeTarget = !directSpeaker)
+            val client = baseClient.newBuilder()
+                .readTimeout(if (directSpeaker) 25L else 30L, TimeUnit.SECONDS)
+                .callTimeout(if (directSpeaker) 28L else 35L, TimeUnit.SECONDS)
                 .build()
-            val req = authorizedBuilder("${baseUrl.trimEnd('/')}/api/devices/${encodePath(deviceId)}/handoff", token)
-                .header("X-Requested-With", "trackferry")
-                .post(json.toRequestBody(jsonMediaType))
-                .build()
-            handoffClient.newCall(req).execute().use { resp ->
+            val req = authorizedBuilder("${baseUrl.trimEnd('/')}$path", token)
+                .apply { if (directSpeaker) header("X-Requested-With", "trackferry") }
+                .post(json.toRequestBody(jsonMediaType)).build()
+            client.newCall(req).execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) error(extractErrorMessage(body, "音箱接力失败：HTTP ${resp.code}"))
-                check(resp.code == 200 && JSONObject(body).optBoolean("confirmed")) { "音箱未确认接力，原设备继续播放" }
+                // 1.34 在播放前拒绝整单的 -1。只有这种响应能安全地再发一次。
+                if (payload.index == -1 && resp.code == 400 && parseAdminApiException(resp.code, body).errorCode == "bad_queue") {
+                    return@runCatching handoff(baseUrl, token, payload.copy(index = 0), directSpeaker, confirmed).getOrThrow()
+                }
+                if (!resp.isSuccessful) error(extractErrorMessage(body, "接力失败：HTTP ${resp.code}"))
+                val reply = JSONObject(body)
+                check(resp.code == 200 && reply.optBoolean("confirmed")) { "目标未确认接力，原设备继续播放" }
+                confirmed(reply)
                 true
             }
         }
     }
-
-    suspend fun handoff(baseUrl: String, token: String, payload: HandoffPayload): Result<Boolean> =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val json = buildHandoffBodyJson(payload, includeTarget = true)
-                val handoffClient = baseClient.newBuilder()
-                    .readTimeout(30, TimeUnit.SECONDS)
-                    .callTimeout(35, TimeUnit.SECONDS)
-                    .build()
-                val req = authorizedBuilder("${baseUrl.trimEnd('/')}/api/client/v1/handoff", token)
-                    .post(json.toRequestBody(jsonMediaType))
-                    .build()
-                handoffClient.newCall(req).execute().use { resp ->
-                    val body = resp.body?.string().orEmpty()
-                    if (!resp.isSuccessful) error(extractErrorMessage(body, "接力失败：HTTP ${resp.code}"))
-                    if (resp.code != 200 || JSONObject(body).optBoolean("confirmed") != true) {
-                        error("目标未确认接力，原设备继续播放")
-                    }
-                    true
-                }
-            }
-        }
 
     private fun buildHandoffBodyJson(payload: HandoffPayload, includeTarget: Boolean): String {
         return JSONObject().apply {
@@ -1534,7 +1539,7 @@ class ClientApiService(
             } else if (payload.trackIds.isNotEmpty()) {
                 put("track_ids", JSONArray(payload.trackIds))
             }
-            put("index", payload.index.coerceAtLeast(0))
+            put("index", payload.index)
             put("position_ms", payload.positionMs.coerceAtLeast(0L))
             put("mode", payload.mode)
             if (!payload.listName.isNullOrBlank()) {
@@ -1669,6 +1674,7 @@ class ClientApiService(
 
         fun extractErrorMessage(body: String, fallback: String): String {
             val json = runCatching { JSONObject(body) }.getOrNull() ?: return fallback
+            AdminApiHelper.reportFailure(json)
             return json.optString("message").ifBlank {
                 json.optString("error").ifBlank { fallback }
             }
@@ -2154,6 +2160,7 @@ class ClientApiService(
                         name = name,
                         subtitle = subtitle,
                         kind = OutputKind.XiaoAi,
+                        speakerTimerAllowed = obj.opt("mode") == "takeover" && obj.opt("takeover_allowed") == true,
                         isOnline = online,
                         volume = 0.65f,
                     )
@@ -2179,6 +2186,7 @@ class ClientApiService(
                         name = name,
                         subtitle = subtitle,
                         kind = if (isCast) OutputKind.Cast else OutputKind.Tv,
+                        tvFullRandom = !isCast && json.optBoolean("tv_full_random"),
                         isOnline = online,
                         volume = 0.60f,
                     )

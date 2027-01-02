@@ -281,3 +281,307 @@ test('歌曲总数返回时，随机播放按钮留在原处', async (t) => {
   const after = await button.boundingBox();
   assert.ok(Math.abs(before.x - after.x) < 1 && Math.abs(before.y - after.y) < 1);
 });
+
+test('接管和历史流转打开同一份脱敏现场，原曲复测不重选随机歌曲', async (t) => {
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true,
+    serviceWorkers: 'block', reducedMotion: 'reduce' });
+  t.after(() => page.close());
+  page.setDefaultTimeout(6000);
+  await page.addInitScript(() => {
+    window.EventSource = class extends EventTarget { close() {} };
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText: async s => { window.copied = s; } } });
+  });
+  const diagnosis = { code: 'F01', action: 'mp3', button: 'verify', copy: 'safe', reason: 'r', fields: [['format', 'FLAC']],
+    timeline: ['12:00:01–12:00:06 +10ms x'], evidence: 'e', advice: 'a' };
+  const run = { id: 12, device_id: 'd1', kind: 'test', started_ms: Date.now() - 12000, source: 'sample',
+    outcome: 'fetched', steps: [], detail: 'private', diagnosis };
+  let check;
+  await page.route('**/*', (route) => {
+    const { origin, pathname } = new URL(route.request().url());
+    if (origin !== 'http://localhost') return route.abort();
+    if (pathname === '/' || pathname.startsWith('/assets/')) return route.fulfill({ path: assets + (pathname === '/' ? '/index.html' : pathname) });
+    if (pathname === '/api/devices/d1/takeover-test') {
+      check = route.request().postDataJSON();
+      return route.fulfill({ json: { ...diagnosis, copy: 'both', check: { ...diagnosis, code: 'S01', action: undefined } } });
+    }
+    return route.fulfill({ json: {
+      '/api/session': { authenticated: true, user: { id: 1, name: '演示', role: 'admin' }, server_id: 'test', can: { settings: true, alarm_devices: '*', manage_lists: 'all' },
+        experience: { mode: 'home_control', policy: 'switchable', can_change_mode: true }, build: { version: 'test', commit: 'test' } },
+      '/api/devices': { devices: [{ device_id: 'd1', name: 'sample', hardware: 'L05B', mode: 'takeover', alias: '', presence: 'online', model: '', notes: [], in_account: true, takeover_allowed: true, hush: 'normal' }] },
+      '/api/xiaomi': { account: { linked: true } }, '/api/observer': { devices: [] },
+      '/api/ai-mode': { config: { devices: [], chat: {}, speech: {} } },
+      '/api/commands': { commands: [] }, '/api/sources': { sources: [] }, '/api/tv/outputs': { devices: [] },
+      '/api/takeover/runs': { runs: [run], stream_ready: true },
+    }[pathname] ?? {} });
+  });
+  await page.goto('http://localhost/#/speakers');
+  await page.locator('.spk-row button').first().tap();
+  const segment = page.getByRole('dialog').getByRole('tab').last();
+  await segment.tap();
+  assert.equal(await segment.getAttribute('aria-selected'), 'true');
+  await page.locator('.diag-row').tap();
+  const report = page.locator('dialog.diag');
+  assert.ok(!(await report.innerText()).includes(run.detail));
+  await report.getByRole('button', { name: diagnosis.button }).tap();
+  await report.getByText(/S01/).waitFor();
+  assert.deepEqual(check, { source: 'check', run_id: 12, action: 'mp3' });
+  await report.locator('.diag-actions button').last().tap();
+  assert.equal(await page.evaluate(() => window.copied), 'both');
+  await page.goto('http://localhost/#/flow');
+  await page.reload();
+  await page.locator('.flow-more .diag-link').first().tap();
+  assert.equal(await report.locator('.diag-step').count(), 1);
+});
+
+async function settingsPage(t, path = 'account') {
+  const page = await phone(t, 'more');
+  const permissions = { admin: true, alarms: [] };
+  const requests = [];
+  await page.route('**/api/**', async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    requests.push(path);
+    const { admin, alarms } = permissions;
+    const json = {
+      '/api/session': { authenticated: true, server_id: 'demo', build: { version: 'test' },
+        user: { id: 1, name: '示例', role: admin ? 'admin' : 'member' },
+        can: { settings: admin, alarm_devices: admin ? '*' : alarms },
+        experience: { mode: 'home_control', policy: 'switchable', can_change_mode: true } },
+      '/api/devices': { devices: [] }, '/api/xiaomi': { account: { linked: false } },
+      '/api/me': { name: '模拟设备' }, '/api/me/devices': { devices: [] },
+      '/api/network': { can_edit: admin, current_route: 'home' },
+      '/api/library': { sources: [], quality: 'high', library: { tracks: 1, artists: 1 }, every_minutes: 60 },
+    }[path];
+    // 其他接口不可用时仍要能查找、展开和返回。
+    return json ? route.fulfill({ json }) : route.fulfill({ status: 503, json: { message: '暂不可用' } });
+  });
+  await page.goto('http://localhost/?admin#/' + path);
+  return { page, permissions, requests };
+}
+
+test('设置搜索恢复原词和位置，旧链接展开对应组和页签，降权后不能再查管理项', async (t) => {
+  const { page, permissions, requests } = await settingsPage(t, 'account/speaker-voice');
+  const input = page.getByRole('searchbox');
+  const results = page.locator('.st-results button');
+  await page.locator('#set-speaker-voice.open #set-listen').waitFor();
+  for (const [query, card] of [['取歌地址', 'address'], ['下载转存', 'acquire'], ['运行日志', 'logs']]) {
+    await input.fill(query);
+    await results.first().click();
+    await page.locator(`#set-${card}`).waitFor();
+    await page.locator('.st-located').first().waitFor();
+    assert.equal(new URL(page.url()).hash, '#/account/' + card);
+    await page.goBack();
+    await results.first().waitFor();
+    assert.equal(await input.inputValue(), query);
+  }
+  await input.fill('设备与安全');
+  await results.last().scrollIntoViewIfNeeded();
+  const top = await page.evaluate(() => scrollY);
+  await results.last().click();
+  await page.locator('#set-ops-storage.open #set-backup').waitFor();
+  await page.goBack();
+  await page.waitForFunction((y) => Math.abs(scrollY - y) < 2, top);
+  await input.fill('');
+  await page.getByRole('tab', { name: '找歌' }).click();
+  await page.locator('#set-sources .st-toggle').click();
+  await page.locator('#set-sources .kept button').first().click();
+  await page.locator('#set-quality.open #set-online-quality').waitFor();
+  assert.equal(await page.getByRole('tab', { name: '播放' }).getAttribute('aria-selected'), 'true');
+  await input.fill('运行日志');
+  await results.first().waitFor();
+  permissions.admin = false;
+  await page.evaluate(() => dispatchEvent(new Event('online')));
+  await page.locator('#set-logs').waitFor({ state: 'detached' });
+  await input.fill('运行日志');
+  assert.equal(await results.count(), 0);
+  requests.length = 0;
+  await page.goto('http://localhost/#/account/ops-storage');
+  await page.locator('#set-quality').waitFor();
+  assert.equal(await page.locator('#set-alarms, #set-online-quality, #set-logs').count(), 0);
+  assert.ok(!requests.some((p) => ['/api/storage', '/api/update', '/api/users', '/api/xiaomi', '/api/sources/subsonic'].includes(p)));
+  permissions.alarms = ['d1'];
+  await page.evaluate(() => dispatchEvent(new Event('online')));
+  await page.locator('#set-alarms').waitFor();
+  await page.locator('#set-alarms').click();
+  await page.waitForURL('**/#/speakers/alarms');
+  await page.locator('.speakers').waitFor();
+  assert.equal(await page.locator('.spk-tabs, .spk-list').count(), 0);
+});
+
+test('纯听搜索只打开个人面板，旧的管理链接不会请求家庭接口', async (t) => {
+  const page = await phone(t, 'account/logs');
+  const input = page.getByRole('searchbox');
+  await input.fill('取歌地址');
+  assert.equal(await page.locator('.st-results button').count(), 0);
+  await input.fill('弱网');
+  await page.locator('.st-results button').first().click();
+  await page.locator('.listen-sheet .q-preload').waitFor();
+  await page.goBack();
+  await page.locator('.st-results button').first().waitFor();
+  assert.equal(await input.inputValue(), '弱网');
+});
+
+test('诊断操作直接打开音箱取歌地址和小米重新登录', async (t) => {
+  const { page } = await settingsPage(t);
+  const report = { fields: [], copy: 'sample', reason: 'r', evidence: 'e', advice: 'a' };
+  await page.route('**/api/xiaomi', (route) => route.fulfill({ json: { account: { linked: true, relink_required: true,
+    diagnosis: { ...report, code: 'X01', action: 'xiaomi', button: 'login' } } } }));
+  await page.route('**/api/library', (route) => route.fulfill({ json: {
+    sources: [{ source: 'kuwo', enabled: true, diagnosis: { ...report, code: 'A01', action: 'address', button: 'open' } }],
+    library: { tracks: 1, artists: 1 }, every_minutes: 60,
+  } }));
+  await page.goto('http://localhost/?diagnosis#/account/sources');
+  await page.locator('#set-sources .diag-link').click();
+  await page.locator('dialog.diag .btn-primary').click();
+  await page.locator('#set-address.open input').waitFor();
+  assert.equal(new URL(page.url()).hash, '#/account/address');
+  await page.locator('#set-xiaomi .diag-link').click();
+  await page.locator('dialog.diag .btn-primary').click();
+  await page.locator('#set-xiaomi.open .link-account').waitFor();
+  assert.equal(new URL(page.url()).hash, '#/account/xiaomi');
+  assert.equal(await page.getByRole('tab', { name: '小爱音箱' }).getAttribute('aria-selected'), 'true');
+});
+
+test('设置行在宽窄屏共用图标、标题和控件对齐线，搜索前后正文同宽', async (t) => {
+  const { page } = await settingsPage(t);
+  await page.locator('#set-lyrics').waitFor();
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    const rows = await page.locator('.st-list .st-head:visible').evaluateAll((heads) => heads.map((head) => {
+      const rect = (el) => el.getBoundingClientRect();
+      const center = (el) => rect(el).top + rect(el).height / 2;
+      const icon = head.querySelector('.st-icon');
+      const title = head.querySelector('h2');
+      const controls = [...head.querySelectorAll('.st-state,.switch,.st-chev')].filter((el) => el.offsetWidth);
+      return {
+        title: title.textContent, icon: icon.querySelector('path').getAttribute('d'),
+        layout: [rect(head).height, rect(icon).width, rect(icon).height, rect(title).left],
+        centered: controls.every((el) => Math.abs(center(el) - center(icon)) <= 0.5),
+        clipped: title.scrollWidth > title.clientWidth,
+      };
+    }));
+    assert.ok(rows.length > 20);
+    assert.equal(new Set(rows.map((r) => r.icon)).size, rows.length);
+    for (const r of rows) {
+      assert.ok(r.icon && r.centered && !r.clipped, r.title);
+      assert.deepEqual(r.layout, rows[0].layout, r.title);
+    }
+    const before = await page.locator('.st-group-box').first().boundingBox();
+    await page.getByRole('searchbox').fill('运行日志');
+    const after = await page.locator('.st-results').boundingBox();
+    assert.deepEqual([after.x, after.width], [before.x, before.width]);
+    await page.getByRole('searchbox').fill('');
+  }
+});
+
+test('切组从第一项开始，滚动和切换页签后侧栏跟随可见项，歌词行只展开', async (t) => {
+  const { page } = await settingsPage(t);
+  await page.setViewportSize({ width: 1280, height: 460 });
+  const nav = page.getByRole('navigation', { name: '设置分类' });
+  const current = nav.locator('[aria-current=true]');
+  const check = async (id) => {
+    const title = await page.locator('#set-' + id + ' .st-head h2').innerText();
+    await page.waitForFunction((text) => document.querySelector('.st-nav [aria-current=true]')?.textContent === text, title);
+    assert.equal(await current.count(), 1);
+  };
+  for (const [group, first] of [['小爱音箱', 'xiaomi'], ['设备与安全', 'connection'], ['播放', 'experience']]) {
+    await nav.getByRole('button', { name: group, exact: true }).click();
+    await check(first);
+  }
+  await page.locator('#set-preload').evaluate((el) => el.scrollIntoView());
+  await check('preload');
+  await page.evaluate(() => scrollTo(0, 0));
+  await check('experience');
+  const lyrics = page.locator('#set-lyrics');
+  assert.equal(await lyrics.locator('.st-head [role=switch]').count(), 0);
+  await lyrics.locator('.st-toggle').click();
+  const bubbles = lyrics.getByRole('switch', { name: '热评气泡' });
+  assert.ok(await bubbles.isChecked());
+  const state = lyrics.locator('.st-state');
+  const was = await state.innerText();
+  await lyrics.locator('label.switch').click();
+  assert.equal(await bubbles.isChecked(), false);
+  assert.notEqual(await state.innerText(), was);
+  assert.equal(await page.evaluate(() => localStorage.getItem('trackferry.bubbles')), '0');
+  await nav.getByRole('button', { name: '设备与安全', exact: true }).click();
+  await nav.getByRole('button', { name: '家庭成员', exact: true }).click();
+  await page.locator('#set-family').waitFor();
+  assert.equal(await current.innerText(), '家庭成员');
+  await page.locator('#set-account-family [role=tab]').first().click();
+  await page.waitForFunction(() => document.querySelector('.st-nav [aria-current=true]')?.textContent === '我的账号');
+});
+
+test('在线单曲排队后能直接进入转存进度，关闭自动扫描时没有成功或重试操作', async (t) => {
+  const { page } = await settingsPage(t, 'search');
+  const list = { guid: 'demo~1', name: '通勤', from: '示例曲库', trackCount: 1 };
+  await page.route('**/api/library/online?*', (route) => route.fulfill({ json: {
+    songs: [{ key: 'demo:1', title: '清晨', artist: '示例', source: 'kuwo', duration_ms: 60000 }], sources: [],
+  } }));
+  await page.route('**/api/acquire', (route) => route.fulfill({ json: {
+    status: { ready: true, downloaded_files: 0, downloaded_bytes: 0 },
+    settings: { auto_playlist: true, auto_scan: false, subdir: '' }, tasks: [],
+  } }));
+  await page.route('**/api/library/playlists?*', (route) => route.fulfill({ json: { playlists: [list] } }));
+  await page.route('**/api/lists/playlist-writes', (route) => route.fulfill({ json: {
+    targets: [{ id: list.guid, name: list.from, status: 'queued' }],
+  } }));
+  await page.locator('.search-box input').fill('清晨');
+  await page.getByText('在线音源', { exact: true }).first().tap();
+  await page.locator('.hit-more').first().tap();
+  await page.getByRole('dialog').getByRole('button', { name: '加入歌单' }).tap();
+  await page.getByRole('dialog').getByRole('button', { name: /通勤/ }).tap();
+  const result = page.locator('.playlist-result');
+  await result.getByText(/通勤.*手动加入/).waitFor();
+  assert.equal(await result.locator('.playlist-line.ok, .playlist-line.bad').count(), 0);
+  await result.getByRole('button', { name: '看进度' }).tap();
+  await page.locator('#set-acquire.open #acq-g0').waitFor();
+});
+
+test('放行词按保存结果重试，关预设、单独加回、输入加回和恢复均保留自定义词', async (t) => {
+  const { page } = await settingsPage(t, 'account/non-music');
+  const state = { builtin: ['故事', '睡前'], off: [], custom: ['小熊'], max: 200 };
+  const writes = [];
+  await page.route('**/api/intent/non-music', (route) => {
+    if (route.request().method() === 'PUT') {
+      const body = route.request().postDataJSON();
+      writes.push(body);
+      state.custom = body.words;
+      state.off = body.off;
+    }
+    return route.fulfill({ json: state });
+  });
+  await page.route('**/api/intent', (route) => {
+    const { text } = route.request().postDataJSON();
+    const word = state.builtin.find((w) => !state.off.includes(w) && text.includes(w));
+    return route.fulfill({ json: word ? { why: 'not_music', word } : { why: 'song', kind: 'song' } });
+  });
+  await page.reload();
+  const card = page.locator('#set-non-music');
+  const preset = (word) => card.locator('.nm-chips button').filter({ hasText: word });
+  await card.locator('.nm-try input').fill('播放睡前故事');
+  await card.locator('.nm-try button').click();
+  await card.locator('.nm-verdict').filter({ hasText: '故事' }).waitFor();
+  await preset('故事').click();
+  await card.locator('.nm-verdict').filter({ hasText: '睡前' }).waitFor();
+  assert.equal(await preset('故事').getAttribute('aria-pressed'), 'false');
+  await preset('故事').click();
+  await card.locator('.nm-verdict').filter({ hasText: '故事' }).waitFor();
+  await preset('故事').click();
+  await card.locator('.nm-add input').fill('故事，树叶');
+  await card.locator('.nm-add button').click();
+  await preset('树叶').waitFor();
+  await preset('睡前').click();
+  await preset('故事').click();
+  await card.locator('.nm-head button').first().click();
+  await card.locator('.nm-verdict').filter({ hasText: '故事' }).waitFor();
+  assert.deepEqual(writes.map((w) => w.off), [['故事'], [], ['故事'], [], ['睡前'], ['睡前', '故事'], []]);
+  assert.deepEqual(state.custom, ['小熊', '树叶']);
+
+  // 旧服拒收不认识的字段，仍可编辑自定义词。
+  delete state.off;
+  await page.reload();
+  await preset('故事').waitFor();
+  assert.ok(await preset('故事').isDisabled());
+  await preset('树叶').click();
+  await preset('树叶').waitFor({ state: 'detached' });
+  assert.deepEqual(writes.at(-1), { words: ['小熊'] });
+});

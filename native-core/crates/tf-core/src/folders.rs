@@ -70,21 +70,19 @@ fn share_name_key(name: &str) -> String {
         .collect()
 }
 
-fn clean_rel_path(raw: &str) -> Option<(Vec<String>, String)> {
+fn clean_rel_path(raw: &str) -> Option<(Vec<&str>, &str)> {
     if raw.trim().is_empty() {
         return None;
     }
-    let normalized = raw.replace('\\', "/");
     let mut segs = Vec::new();
-    for part in normalized.split('/') {
-        let p = part;
+    for p in raw.split(['/', '\\']) {
         if p.is_empty() || p == "." {
             continue;
         }
         if p.trim() == ".." {
             return None;
         }
-        segs.push(p.to_owned());
+        segs.push(p);
     }
     let file_name = segs.pop()?;
     Some((segs, file_name))
@@ -184,7 +182,6 @@ struct NodeData {
     node: FolderNode,
     children: Vec<String>,
     direct: Vec<FolderEntry>,
-    seen_tracks: HashSet<usize>,
 }
 
 pub struct FolderTree {
@@ -212,44 +209,36 @@ impl FolderTree {
             return tree;
         }
 
-        struct RawRef {
-            track_idx: usize,
-            source: String,
-            dirs: Vec<String>,
-            file_name: String,
-        }
-
-        let mut source_order: Vec<String> = Vec::new();
-        let mut seen_source: HashSet<String> = HashSet::new();
-        let mut by_source: BTreeMap<String, Vec<RawRef>> = BTreeMap::new();
-
+        // 同一目录只展开一次。路径片段借用曲目，目录建好后只保留文件名。
+        let mut active_sources = Vec::new();
+        let mut by_source: HashMap<&str, HashMap<Vec<&str>, Vec<FolderEntry>>> = HashMap::new();
         for (idx, t) in tree.tracks.iter().enumerate() {
-            let mut push_ref = |src: &str, rel: &str| {
-                if src.is_empty() || rel.is_empty() {
-                    return;
+            let primary = (&t.source_kind, &t.folder_rel);
+            let others = t
+                .alt_folders
+                .iter()
+                .map(|alt| (&alt.source_kind, &alt.folder_rel));
+            for (src, rel) in std::iter::once(primary).chain(others) {
+                if src.is_empty() {
+                    continue;
                 }
-                if let Some((dirs, file_name)) = clean_rel_path(rel) {
-                    if seen_source.insert(src.to_owned()) {
-                        source_order.push(src.to_owned());
-                    }
-                    by_source.entry(src.to_owned()).or_default().push(RawRef {
+                let Some((dirs, file_name)) = clean_rel_path(rel) else {
+                    continue;
+                };
+                let folders = by_source.entry(src).or_insert_with(|| {
+                    active_sources.push(src.as_str());
+                    HashMap::new()
+                });
+                let entries = folders.entry(dirs).or_default();
+                // 同一首的全部副本相邻，保留在这个目录里遇到的第一份。
+                if entries.last().is_none_or(|e| e.track_idx != idx) {
+                    entries.push(FolderEntry {
                         track_idx: idx,
-                        source: src.to_owned(),
-                        dirs,
-                        file_name,
+                        file_name: file_name.to_owned(),
                     });
                 }
-            };
-            push_ref(&t.source_kind, &t.folder_rel);
-            for alt in &t.alt_folders {
-                push_ref(&alt.source_kind, &alt.folder_rel);
             }
         }
-
-        let active_sources: Vec<String> = source_order
-            .into_iter()
-            .filter(|s| by_source.get(s).is_some_and(|v| !v.is_empty()))
-            .collect();
         if active_sources.is_empty() {
             return tree;
         }
@@ -268,11 +257,10 @@ impl FolderTree {
                     },
                     children: Vec::new(),
                     direct: Vec::new(),
-                    seen_tracks: HashSet::new(),
                 },
             );
         } else {
-            tree.root_id = folder_id(&active_sources[0], "");
+            tree.root_id = folder_id(active_sources[0], "");
         }
 
         let ensure_node = |nodes: &mut HashMap<String, NodeData>,
@@ -299,7 +287,6 @@ impl FolderTree {
                     },
                     children: Vec::new(),
                     direct: Vec::new(),
-                    seen_tracks: HashSet::new(),
                 },
             );
             if !parent_id.is_empty() {
@@ -309,7 +296,7 @@ impl FolderTree {
             }
         };
 
-        for src in &active_sources {
+        for src in active_sources {
             let src_name = default_source_name(src).to_owned();
             let root_id = folder_id(src, "");
             let parent_of_root = if tree.multi_source {
@@ -322,39 +309,28 @@ impl FolderTree {
                 root_id.clone(),
                 parent_of_root,
                 src_name.clone(),
-                src.clone(),
+                src.to_owned(),
                 src_name.clone(),
                 String::new(),
             );
 
-            if let Some(items) = by_source.get(src) {
-                for item in items {
-                    let mut cur_id = root_id.clone();
-                    let mut built: Vec<&str> = Vec::new();
-                    for seg in &item.dirs {
-                        built.push(seg.as_str());
-                        let rel = built.join("/");
-                        let next_id = folder_id(&item.source, &rel);
-                        ensure_node(
-                            &mut tree.nodes,
-                            next_id.clone(),
-                            cur_id,
-                            seg.clone(),
-                            item.source.clone(),
-                            src_name.clone(),
-                            rel,
-                        );
-                        cur_id = next_id;
-                    }
-                    if let Some(folder) = tree.nodes.get_mut(&cur_id) {
-                        if folder.seen_tracks.insert(item.track_idx) {
-                            folder.direct.push(FolderEntry {
-                                track_idx: item.track_idx,
-                                file_name: item.file_name.clone(),
-                            });
-                        }
-                    }
+            for (dirs, entries) in by_source.remove(src).unwrap() {
+                let mut cur_id = root_id.clone();
+                for (i, seg) in dirs.iter().enumerate() {
+                    let rel = dirs[..=i].join("/");
+                    let next_id = folder_id(src, &rel);
+                    ensure_node(
+                        &mut tree.nodes,
+                        next_id.clone(),
+                        cur_id,
+                        (*seg).to_owned(),
+                        src.to_owned(),
+                        src_name.clone(),
+                        rel,
+                    );
+                    cur_id = next_id;
                 }
+                tree.nodes.get_mut(&cur_id).unwrap().direct = entries;
             }
         }
 
@@ -669,9 +645,25 @@ impl FolderTree {
         let node = self.nodes.get(target)?;
         let effective_recursive =
             recursive || (node.node.direct_tracks == 0 && node.node.total_tracks > 0);
+        let indices = self.track_indices(target, effective_recursive, track_sort)?;
+        Some(indices.into_iter().map(|i| self.track(i)).collect())
+    }
+
+    // 显式请求本层时不能套用纯分类目录的默认递归规则。
+    pub(crate) fn track_ids(&self, id: &str, recursive: bool, sort: &str) -> Option<Vec<&str>> {
+        let indices = self.track_indices(id, recursive, sort)?;
+        Some(
+            indices
+                .into_iter()
+                .map(|i| self.tracks[i].id.as_str())
+                .collect(),
+        )
+    }
+
+    fn track_indices(&self, id: &str, recursive: bool, sort: &str) -> Option<Vec<usize>> {
+        self.nodes.get(id)?;
         let mut out = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
-        self.collect_tracks(target, effective_recursive, track_sort, &mut seen, &mut out);
+        self.collect_tracks(id, recursive, sort, &mut HashSet::new(), &mut out);
         Some(out)
     }
 
@@ -681,7 +673,7 @@ impl FolderTree {
         recursive: bool,
         track_sort: &str,
         seen: &mut HashSet<String>,
-        out: &mut Vec<Track>,
+        out: &mut Vec<usize>,
     ) {
         let Some(n) = self.nodes.get(id) else {
             return;
@@ -693,7 +685,7 @@ impl FolderTree {
         for e in entries {
             let t = &self.tracks[e.track_idx];
             if seen.insert(t.id.clone()) {
-                out.push(self.track(e.track_idx));
+                out.push(e.track_idx);
             }
         }
         if !recursive {
@@ -980,6 +972,32 @@ mod tests {
         let id = folder_id("files", "流行");
         assert!(id.starts_with("fld:files:"));
         assert_eq!(id.len(), "fld:files:".len() + 12);
+    }
+
+    #[test]
+    fn aliases_in_one_folder_keep_the_first_filename_and_source_order() {
+        let tree = FolderTree::build(
+            serde_json::from_value(serde_json::json!([
+                {"id":1, "source_kind":"files", "folder_rel":"书\\上/3.wav", "alt_folders":[
+                    {"source_kind":"feiniu", "folder_rel":"上/副本.wav"},
+                    {"source_kind":"files", "folder_rel":"书/./上/1.wav"},
+                    {"source_kind":"files", "folder_rel":"书/下/4.wav"}]},
+                {"id":2, "source_kind":"files", "folder_rel":"书//上/2.wav"}
+            ]))
+            .unwrap(),
+        );
+        assert_eq!(
+            tree.nodes[FOLDER_ROOT_ALL].children,
+            [folder_id("files", ""), folder_id("feiniu", "")]
+        );
+        assert_eq!(tree.nodes[FOLDER_ROOT_ALL].node.total_tracks, 2);
+        let folder = folder_id("files", "书/上");
+        assert_eq!(tree.track_ids(&folder, false, "").unwrap(), ["2", "1"]);
+        assert_eq!(
+            tree.track_ids(&folder_id("files", "书/下"), false, "")
+                .unwrap(),
+            ["1"]
+        );
     }
 
     #[test]

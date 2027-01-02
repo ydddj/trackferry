@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"trackferry/internal/home"
+	"trackferry/internal/intent"
 	"trackferry/internal/live"
 	"trackferry/internal/store"
 	"trackferry/internal/takeover"
@@ -168,5 +169,141 @@ func TestControl(t *testing.T) {
 	}
 	if c := call(h, "POST", "/api/devices/d1/control", "", `{"action":"play"}`).Code; c != 401 {
 		t.Fatal(c)
+	}
+}
+
+func TestSpeakerPauseWithoutRun(t *testing.T) {
+	t.Parallel()
+	s, _, _, admin, key := haServer(t)
+	acct := linkAccount(t, s, "")
+	h := s.Handler()
+	for _, tc := range []struct {
+		id       string
+		position int64
+		want     string
+	}{
+		{"", 0, home.Paused},
+		{"", 43000, home.Paused},
+		{xiaomi.OurAudioID, 43000, home.Idle},
+		{"77", 0, home.Paused},
+		{"77", 43000, home.Paused},
+	} {
+		detail := map[string]any{"duration": 268667, "position": tc.position}
+		if tc.id != "" {
+			detail["audio_id"] = tc.id
+		}
+		info, _ := json.Marshal(map[string]any{"status": xiaomi.PlayPaused, "volume": 30, "play_song_detail": detail})
+		data, _ := json.Marshal(map[string]string{"info": string(info)})
+		acct.list.Store(string(data))
+		s.Home = home.New(home.Source{Hub: s.Dispatcher.Live, Devices: s.Store.Devices, Pending: s.Store.PendingVolumes, Status: s.Xiaomi.PlayStatus}, s.Log, home.DefaultCadence)
+		rec, body := do(t, h, "/api/devices/d1/control", admin)
+		if rec.Code != 200 || body["state"] != tc.want || body["volume"] != float64(30) {
+			t.Errorf("control audio %q: HTTP %d %v", tc.id, rec.Code, body)
+		}
+		x := speakerOf(t, h, key, "d1")
+		if x.State != tc.want || x.Volume == nil || *x.Volume != 30 || x.PlayID != nil || x.TrackID != nil {
+			t.Errorf("HA audio %q: %+v", tc.id, x)
+		}
+		if tc.want == home.Idle && (x.DurationMS != nil || x.PositionMS != nil || x.PositionAt != nil) {
+			t.Error("idle speaker reported old progress")
+		}
+	}
+}
+
+func TestSpeakerStopAndNativePause(t *testing.T) {
+	t.Parallel()
+	for _, action := range []string{"button", "observe", "takeover"} {
+		t.Run(action, func(t *testing.T) {
+			s, _, _, admin, key := haServer(t)
+			const paused = `{"info":"{\"status\":2,\"volume\":30,\"play_song_detail\":{\"duration\":268667,\"position\":0}}"}`
+			acct := linkAccount(t, s, paused)
+			s.Home = home.New(home.Source{Hub: s.Dispatcher.Live, Devices: s.Store.Devices, Pending: s.Store.PendingVolumes, Status: s.Xiaomi.PlayStatus}, s.Log, home.DefaultCadence)
+			s.Dispatcher.OnStop = s.Home.Stopped
+			s.Engine.Playback = s.Home
+			s.Dispatcher.Allowed = func(string) bool { return true }
+			h := s.Handler()
+			check := func(want string) {
+				t.Helper()
+				rec, body := do(t, h, "/api/devices/d1/control", admin)
+				x := speakerOf(t, h, key, "d1")
+				if rec.Code != 200 || body["state"] != want || x.State != want || x.Volume == nil || *x.Volume != 30 || x.PlayID != nil || x.TrackID != nil || x.Title != nil || x.Queue != nil {
+					t.Fatalf("want %s, control %v, HA %+v", want, body, x)
+				}
+				if want == home.Idle && (x.DurationMS != nil || x.PositionMS != nil || x.PositionAt != nil || x.SourceKind != nil) {
+					t.Fatalf("residual progress: %+v", x)
+				}
+				if want == home.Paused && (x.DurationMS == nil || *x.DurationMS != 268667 || x.PositionMS == nil || *x.PositionMS != 0) {
+					t.Fatalf("missing pause progress: %+v", x)
+				}
+			}
+			check(home.Paused)
+			if action == "button" {
+				if r := call(h, "POST", "/api/ha/speakers/d1/control", key, `{"action":"stop"}`); r.Code != 204 {
+					t.Fatal(r.Code, r.Body)
+				}
+			} else {
+				if _, err := s.Store.SetDeviceMode(t.Context(), "d1", action); err != nil {
+					t.Fatal(err)
+				}
+				voice := func(query string, stale bool) {
+					in := intent.Spoken(query)
+					s.Dispatcher.OnCommand(t.Context(), store.Command{DeviceID: "d1", Query: query, IntentKind: in.Kind, IntentControl: in.Control, Stale: stale, UpstreamMS: time.Now().UnixMilli()}, "LX06", action)
+				}
+				voice("暂停", false)
+				voice("停止", true)
+				check(home.Paused)
+				voice("停止", false)
+			}
+			check(home.Idle)
+			check(home.Idle)
+			acct.list.Store(`{"info":"{\"status\":1,\"volume\":30}"}`)
+			if _, b := do(t, h, "/api/devices/d1/control", admin); b["state"] != home.Playing {
+				t.Fatal(b)
+			}
+			acct.list.Store(paused)
+			check(home.Paused)
+		})
+	}
+}
+
+func TestSpeakerStopThenAnnounce(t *testing.T) {
+	t.Parallel()
+	s, sp, h, admin, key := haServer(t)
+	const paused = `{"info":"{\"status\":2,\"volume\":30,\"play_song_detail\":{\"duration\":268667,\"position\":0}}"}`
+	account := linkAccount(t, s, paused)
+	s.Engine.Playback = s.Home
+	const path = "/api/devices/d1/control"
+	if rec := call(h, "POST", path, admin, `{"action":"stop"}`); rec.Code != 204 {
+		t.Fatal(rec.Code, rec.Body)
+	}
+	check := func(want string) {
+		t.Helper()
+		if rec, body := do(t, h, path, admin); rec.Code != 200 || body["state"] != want || body["queue"] != nil {
+			t.Fatalf("want %s without queue, got HTTP %d %v", want, rec.Code, body)
+		}
+	}
+	check(home.Idle)
+	code, job := ask(t, h, "POST", "/api/announce?device=d1&chime=0", admin, speech(time.Second, 0.2))
+	if code != http.StatusAccepted {
+		t.Fatal(code, job)
+	}
+	// Read the speaker while it is playing the message, with HA disconnected.
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if p, _ := sp.PlayStatus(t.Context(), "d1"); p.Playing() {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatal("announcement did not start")
+		}
+	}
+	account.list.Store(`{"info":"{\"status\":1,\"volume\":30}"}`)
+	check(home.Playing)
+	if x := finished(t, h, "/api/announce/"+job["id"].(string), admin)[0].(map[string]any); x["state"] != announceDone || x["resumed"] == true {
+		t.Fatal(x)
+	}
+	account.list.Store(paused)
+	check(home.Idle)
+	if x := speakerOf(t, h, key, "d1"); x.State != home.Idle || x.Queue != nil || x.PlayID != nil || x.PositionMS != nil {
+		t.Fatalf("HA after reconnect: %+v", x)
 	}
 }

@@ -4,7 +4,7 @@ namespace TrackFerry.CoreBridge.Native;
 
 /// <summary>
 /// Rust `tf-audio-desktop` 桌面发烧级音频引擎 P/Invoke C-ABI 绑定。
-/// 支持 WASAPI 共享/独占位完美输出、自动采样率切换、10 段参量 EQ、ReplayGain、交叉淡化以及无锁时钟/频谱快照。
+/// 支持 WASAPI 共享/独占输出、自动采样率切换、10 段参量 EQ、ReplayGain、交叉淡化以及无锁时钟/频谱快照。
 /// </summary>
 public static class TfAudioNative
 {
@@ -25,8 +25,10 @@ public static class TfAudioNative
 
         if (NativeLibrary.TryLoad(LibraryName, typeof(TfAudioNative).Assembly, null, out var handle))
         {
+            var compatible = NativeLibrary.TryGetExport(handle, "tf_audio_desktop_queue_next", out _) &&
+                NativeLibrary.TryGetExport(handle, "tf_audio_desktop_set_replay_gain", out _);
             NativeLibrary.Free(handle);
-            return true;
+            return compatible;
         }
         return false;
     }
@@ -45,6 +47,27 @@ public static class TfAudioNative
         byte gaplessPreload);
 
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern byte tf_audio_desktop_has_decoder();
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern IntPtr tf_audio_desktop_prepare_stream_ex(
+        SafeTfAudioHandle audioHandle,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string uri,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string? bearerToken,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string? cachePath, out byte decodeError, out IntPtr reason);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern void tf_audio_free_string(IntPtr text);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern IntPtr tf_audio_desktop_prepare_stream(
+        SafeTfAudioHandle audioHandle,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string uri,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string? bearerToken,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string? cachePath,
+        out byte decodeError);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
     internal static extern IntPtr tf_audio_desktop_prepare_http(
         SafeTfAudioHandle audioHandle,
         [MarshalAs(UnmanagedType.LPUTF8Str)] string uri,
@@ -57,6 +80,19 @@ public static class TfAudioNative
         SafeTfAudioSourceHandle source,
         double replayGainDb,
         byte gaplessPreload);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern IntPtr tf_audio_desktop_prepare_next(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string path);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern byte tf_audio_desktop_queue_next(SafeTfAudioHandle handle, SafeTfAudioSourceHandle source, ulong token);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern byte tf_audio_desktop_transitioned(SafeTfAudioHandle handle, ulong token, byte cancel);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern TfNativeStatus tf_audio_desktop_set_replay_gain(SafeTfAudioHandle handle, byte mode);
 
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
     internal static extern void tf_audio_desktop_destroy_prepared(IntPtr source);

@@ -1,5 +1,6 @@
 import { api, type Collection, type HereListed, type OnlineSong, type Single } from './api';
 import { HERE } from './ear';
+import { cancelHandoff } from './handoff';
 import { remoteEnabled } from './experience';
 import { localPlayer } from './experience';
 import { readPlace, type Place } from './nav';
@@ -40,6 +41,7 @@ const listOnServer = (output: string) => !tvID(output) || !!activeTV(output)?.ki
 /** The same selection drives both outputs. A newer play supersedes an unresolved one. */
 export async function playOn(output: string, what: Playback, how: 'now' | 'next' | 'last' = 'now'): Promise<'started' | 'queued' | undefined> {
   if (output !== HERE && !remoteEnabled()) return;
+  if (how === 'now') cancelHandoff();
   sending?.abort();
   setTook();
   sending = undefined;
@@ -103,7 +105,7 @@ export async function playOn(output: string, what: Playback, how: 'now' | 'next'
         ? { source: 'songs', list: what.online.list, songs: what.online.songs.map((x) => ({ key: x.key, title: x.title, artist: x.artist })), start: what.start }
         : { source: 'songs', list: what.rows.list, songs: what.rows.songs.map((x) => (x.id ? { track_id: x.id, title: x.title, artist: x.artist } : { key: x.online, title: x.title, artist: x.artist })), start: what.start }, controller.signal);
       if (controller.signal.aborted) return;
-      setTook(r.took);
+      setTook(r.took, r.skipped);
     } else if ('single' in what && how !== 'now') {
       const r = await api.queueSong(output, what.single, how, controller.signal);
       if (controller.signal.aborted) return;
@@ -113,7 +115,7 @@ export async function playOn(output: string, what: Playback, how: 'now' | 'next'
         : { ...('collection' in what ? { ...what.collection, ref: what.ref, position_ms: what.at } : { source: 'picks' as const, name: what.picks.all ? what.picks.list : undefined, track_ids: what.picks.tracks.map((t) => t.id) }), track_id: what.start };
       const r = await api.play(output, send, controller.signal);
       if (controller.signal.aborted) return;
-      setTook(r.took);
+      setTook(r.took, r.skipped);
     }
     return 'started';
   } catch (error) {
@@ -125,6 +127,7 @@ export async function playOn(output: string, what: Playback, how: 'now' | 'next'
 }
 
 export function cancelRemotePlay() {
+  cancelHandoff();
   sending?.abort();
   sending = undefined;
   cancelPendingList();

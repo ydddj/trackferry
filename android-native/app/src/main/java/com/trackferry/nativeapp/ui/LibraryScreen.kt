@@ -1,5 +1,6 @@
 package com.trackferry.nativeapp.ui
 
+import androidx.compose.foundation.layout.FlowRow
 import com.trackferry.nativeapp.stage.WaterPicture
 import com.trackferry.nativeapp.data.readCatalog
 import com.trackferry.nativeapp.data.bySongName
@@ -487,7 +488,7 @@ fun LibraryScreen(
                                         }
                                     }
                                     session?.checkCurrent()
-                                    onPlayQueue(queue, start)
+                                    onPlayQueue(queue, if (song == null) -1 else start)
                                 }.onFailure { application?.playbackStore?.setErrorMessage(it.message ?: "收藏读取失败") }
                             } finally { state.playing = false }
                         }
@@ -514,16 +515,16 @@ fun LibraryScreen(
                     onPlayPlaylist = { pl ->
                         scope.launch {
                             loadPlayablePlaylist(application, mirrorRepository, tracksById, pl)
-                                .takeIf { it.isNotEmpty() }?.let { onPlayQueue(it, 0) }
+                                .takeIf { it.isNotEmpty() }?.let { onPlayQueue(it, -1) }
                         }
                     },
                     onOpenNeteasePlaylist = { open(LibraryRoute.NeteasePlaylistDetail(it)) },
                     onPlayNeteasePlaylist = { ne ->
                         // 列表接口只给歌单信息，曲目要另外读；沙盒数据自带曲目。
                         val playable = ne.entries.mapNotNull { it.track }
-                        if (playable.isNotEmpty()) onPlayQueue(playable, 0) else scope.launch {
+                        if (playable.isNotEmpty()) onPlayQueue(playable, -1) else scope.launch {
                             loadPlayablePlaylist(application, mirrorRepository, tracksById, ne.asPlaylist())
-                                .takeIf { it.isNotEmpty() }?.let { onPlayQueue(it, 0) }
+                                .takeIf { it.isNotEmpty() }?.let { onPlayQueue(it, -1) }
                         }
                     },
                     onFollowNetease = { link, liked ->
@@ -742,7 +743,7 @@ private fun LibraryHomeContent(
                     if (preview == null) mirrorRepository?.favoriteTracks().orEmpty()
                     else checkNotNull(mirrorRepository).readFavorites().getOrThrow().tracks
                 }
-                onPlayQueue(queue, start)
+                onPlayQueue(queue, if (selected == null) -1 else start)
             }.onFailure { app?.playbackStore?.setErrorMessage(it.message ?: "收藏读取失败") }
         }
     }
@@ -857,7 +858,7 @@ private fun LibraryHomeContent(
                             library.syncError != null -> "曲库没同步下来：${library.syncError}"
                             listen -> "曲库里还没有歌，可以去搜索已接入的音乐。"
                             canConfigure -> "连接飞牛音乐、Navidrome、Jellyfin 或 Emby，或者把音乐文件夹只读挂载到容器的 /music。"
-                            else -> "请管理员在设置里连接曲库。"
+                            else -> "请管理员在「设置 → 曲库 → 曲库来源」连接曲库。"
                         }, color = palette.ink2, fontSize = DesignTokens.TypeSize.caption)
                         if (canConfigure) PwaButton(if (expired) "重新登录" else "去设置", small = true, onClick = onLibrarySettings)
                     }
@@ -1136,7 +1137,7 @@ private fun LibraryHomeContent(
                         count = (library.playlists.size + library.neteasePlaylists.size).toString(),
                         specId = "library.shelfTitle",
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(DesignTokens.Layout.spaceSmDp)) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(DesignTokens.Layout.spaceSmDp)) {
                         ShelfQuietButton(createPlaylistTitle(library.playlistSources), onOpenCreatePlaylist)
                         ShelfQuietButton("导入") { importOpen = true }
                     }
@@ -1166,7 +1167,7 @@ private fun LibraryHomeContent(
                             onPlay = {
                                 homeScope.launch {
                                     loadPlayablePlaylist(app, mirrorRepository, tracksById, pl)
-                                        .takeIf { it.isNotEmpty() }?.let { onPlayQueue(it, 0) }
+                                        .takeIf { it.isNotEmpty() }?.let { onPlayQueue(it, -1) }
                                 }
                             },
                         )
@@ -1179,9 +1180,9 @@ private fun LibraryHomeContent(
                             onOpen = { onOpenNeteasePlaylist(ne.id) },
                             onPlay = {
                                 val ready = ne.entries.mapNotNull { it.track }
-                                if (ready.isNotEmpty()) onPlayQueue(ready, 0) else homeScope.launch {
+                                if (ready.isNotEmpty()) onPlayQueue(ready, -1) else homeScope.launch {
                                     loadPlayablePlaylist(app, mirrorRepository, tracksById, ne.asPlaylist())
-                                        .takeIf { it.isNotEmpty() }?.let { onPlayQueue(it, 0) }
+                                        .takeIf { it.isNotEmpty() }?.let { onPlayQueue(it, -1) }
                                 }
                             },
                         )
@@ -1360,9 +1361,9 @@ internal suspend fun playLibraryRandom(
         app?.playbackStore?.setErrorMessage("暂时没有可随机播放的歌曲")
     } else if (app != null) {
         app.haptics.mediumClick()
-        app.playbackController.playQueue(songs, 0, shuffled = true)
+        app.playbackController.playQueue(songs, shuffled = true)
     } else {
-        onPlayQueue(songs, 0)
+        onPlayQueue(songs, -1)
     }
 }
 
@@ -1573,7 +1574,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.allSongsSection(
         val palette = LocalPalette.current
         Column(modifier = Modifier.fillMaxWidth().padding(horizontal = DesignTokens.Layout.gutterDp)) {
             Spacer(Modifier.height(DesignTokens.Layout.chipHeightDp))
-            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            FlowRow(Modifier.fillMaxWidth(), itemVerticalAlignment = Alignment.CenterVertically) {
                 Text(
                     text = "全部歌曲",
                     color = palette.inkBright,
@@ -1603,18 +1604,18 @@ private fun androidx.compose.foundation.lazy.LazyListScope.allSongsSection(
                         fontSize = DesignTokens.TypeSize.caption,
                         modifier = Modifier
                             .clip(RoundedCornerShape(DesignTokens.Layout.spaceMdDp))
-                            .clickable { onPlayQueue(state.items, 0) }
+                            .clickable { onPlayQueue(state.items, -1) }
                             .padding(horizontal = DesignTokens.Layout.spaceMdDp, vertical = DesignTokens.Layout.spaceSmDp),
                     )
                 }
             }
             Spacer(Modifier.height(DesignTokens.Layout.spaceLgDp))
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+                itemVerticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                FlowRow(itemVerticalAlignment = Alignment.CenterVertically) {
                     BatchSelectButton(selection, state.items, state.pages > 1, DesignTokens.Layout.spaceLgDp)
                     // 分段排序保留选中项的反色文字。
                     Row(
@@ -1622,6 +1623,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.allSongsSection(
                             .clip(RoundedCornerShape(DesignTokens.Layout.spaceLgDp))
                             .glass(palette, GlassLayer.Track)
                             .padding(DesignTokens.Layout.spaceXsDp),
+                        verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(DesignTokens.Layout.space2xsDp),
                     ) {
                         listOf("added" to "最近收录", "name" to "歌名").forEach { (key, label) ->
@@ -1708,51 +1710,51 @@ internal fun AllSongsPager(page: Int, pages: Int, onTurnPage: (Int) -> Unit) {
     var draft by remember(page) { mutableStateOf(page.toString()) }
     @Composable
     fun PagerButton(label: String, enabled: Boolean, target: Int) {
-        Text(
-            text = label,
-            color = if (enabled) palette.ink else palette.ink3.copy(alpha = 0.5f),
-            fontSize = DesignTokens.TypeSize.caption,
-            fontWeight = FontWeight(520),
-            modifier = Modifier
+        Box(
+            Modifier.compactAction(enabled) { keyboard?.hide(); onTurnPage(target) }
                 .clip(RoundedCornerShape(DesignTokens.Layout.spaceLgDp))
-                .clickable(enabled = enabled) { keyboard?.hide(); onTurnPage(target) }
                 .glass(palette, if (enabled) GlassLayer.Control else GlassLayer.Disabled)
-                .padding(horizontal = DesignTokens.Layout.spaceMdDp, vertical = DesignTokens.Layout.spaceMdDp),
-        )
+                .padding(horizontal = DesignTokens.Layout.spaceMdDp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(label, color = if (enabled) palette.ink else palette.ink3.copy(alpha = 0.5f),
+                fontSize = DesignTokens.TypeSize.caption, fontWeight = FontWeight(520))
+        }
     }
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = DesignTokens.Layout.space3xlDp),
-        verticalAlignment = Alignment.CenterVertically,
+    FlowRow(
+        modifier = Modifier.fillMaxWidth().padding(vertical = DesignTokens.Layout.spaceXlDp),
+        itemVerticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(DesignTokens.Layout.spaceSmDp, Alignment.CenterHorizontally),
     ) {
         PagerButton("上一页", page > 1, page - 1)
-        // 页码框：输入页码后按键盘上的「前往」跳页
-        BasicTextField(
-            value = draft,
-            onValueChange = { v -> draft = v.filter(Char::isDigit).take(6) },
-            singleLine = true,
-            textStyle = TextStyle(color = palette.ink, fontSize = DesignTokens.TypeSize.caption, textAlign = TextAlign.Center),
-            cursorBrush = SolidColor(palette.ink),
-            keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
-                keyboardType = androidx.compose.ui.text.input.KeyboardType.Number,
-                imeAction = androidx.compose.ui.text.input.ImeAction.Go,
-            ),
-            keyboardActions = androidx.compose.foundation.text.KeyboardActions(onGo = {
-                keyboard?.hide()
-                val target = draft.toIntOrNull()
-                if (target != null && target in 1..pages && target != page) onTurnPage(target)
-                else draft = page.toString()
-            }),
-            modifier = Modifier
-                .weight(1f, fill = false).width(DesignTokens.Layout.nowBarHeightDp)
-                .semantics { contentDescription = "跳转到页码" }
-                .clip(RoundedCornerShape(DesignTokens.Layout.spaceMdDp))
-                .glass(palette, GlassLayer.Field)
-                .padding(vertical = DesignTokens.Layout.spaceMdDp),
-        )
-        Text(text = "/ ${pages}", color = palette.ink2, fontSize = DesignTokens.TypeSize.caption)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(DesignTokens.Layout.spaceSmDp)) {
+            // 页码框：输入页码后按键盘上的「前往」跳页
+            BasicTextField(
+                value = draft,
+                onValueChange = { v -> draft = v.filter(Char::isDigit).take(6) },
+                singleLine = true,
+                textStyle = TextStyle(color = palette.ink, fontSize = DesignTokens.TypeSize.caption, textAlign = TextAlign.Center),
+                cursorBrush = SolidColor(palette.ink),
+                keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                    keyboardType = androidx.compose.ui.text.input.KeyboardType.Number,
+                    imeAction = androidx.compose.ui.text.input.ImeAction.Go,
+                ),
+                keyboardActions = androidx.compose.foundation.text.KeyboardActions(onGo = {
+                    keyboard?.hide()
+                    val target = draft.toIntOrNull()
+                    if (target != null && target in 1..pages && target != page) onTurnPage(target)
+                    else draft = page.toString()
+                }),
+                modifier = Modifier
+                    .width(DesignTokens.Layout.nowBarHeightDp)
+                    .semantics { contentDescription = "跳转到页码" }
+                    .heightIn(min = controlHeight)
+                    .clip(RoundedCornerShape(DesignTokens.Layout.spaceLgDp))
+                    .glass(palette, GlassLayer.Field)
+                    .wrapContentHeight(),
+            )
+            Text(text = "/ ${pages}", color = palette.ink2, fontSize = DesignTokens.TypeSize.caption)
+        }
         PagerButton("跳转", draft.toIntOrNull()?.let { it in 1..pages && it != page } == true, draft.toIntOrNull() ?: page)
         PagerButton("下一页", page < pages, page + 1)
     }
@@ -2281,19 +2283,19 @@ internal fun CatalogFilterBar(
         elevation = 0.dp,
         modifier = Modifier
             .fillMaxWidth()
-            .height(42.dp),
+            .heightIn(min = DesignTokens.Layout.folderSearchHeightDp),
     ) {
         Row(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 14.dp),
+                .fillMaxWidth().heightIn(min = DesignTokens.Layout.folderSearchHeightDp)
+                .padding(horizontal = DesignTokens.Layout.space2xlDp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            TfVectorIcon(icon = TfIcon.Search, tint = palette.ink3, size = 16.dp)
-            Spacer(Modifier.width(8.dp))
-            Box(modifier = Modifier.weight(1f)) {
+            TfVectorIcon(icon = TfIcon.Search, tint = palette.ink3, size = DesignTokens.Layout.space3xlDp)
+            Spacer(Modifier.width(DesignTokens.Layout.spaceMdDp))
+            Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
                 if (query.isEmpty()) {
-                    Text(placeholder, color = palette.ink3, fontSize = DesignTokens.TypeSize.caption)
+                    ControlHint(placeholder)
                 }
                 BasicTextField(
                     value = query,
@@ -2307,12 +2309,12 @@ internal fun CatalogFilterBar(
             if (query.isNotEmpty()) {
                 Box(
                     modifier = Modifier
-                        .size(26.dp)
+                        .width(touchSize).height(DesignTokens.Layout.folderSearchHeightDp)
                         .clip(CircleShape)
                         .clickable { onQueryChange("") },
                     contentAlignment = Alignment.Center,
                 ) {
-                    TfVectorIcon(icon = TfIcon.Close, tint = palette.ink2, size = 13.dp)
+                    TfVectorIcon(icon = TfIcon.Close, tint = palette.ink2, size = DesignTokens.Layout.folderGlyphSmallDp)
                 }
             }
         }
@@ -2463,6 +2465,7 @@ fun SubPageFloatingTopBar(
 fun OutputPillBadge(
     activeOutput: OutputTarget,
     onClick: () -> Unit,
+    height: Dp = DesignTokens.Layout.chipHeightDp,
 ) {
     if (LocalListening.current) {
         val app = LocalContext.current.applicationContext as? TrackFerryApp
@@ -2478,7 +2481,7 @@ fun OutputPillBadge(
         layer = GlassLayer.Control,
         elevation = 0.dp,
         modifier = Modifier
-            .height(DesignTokens.Layout.chipHeightDp)
+            .height(height)
             .semantics { contentDescription = "播放到：${activeOutput.name}" }
             .clickable(role = Role.Button, onClick = onClick),
     ) {
@@ -2504,7 +2507,7 @@ fun OutputPillBadge(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 // 音箱名字很长时收住，不把整个按钮顶出屏幕
-                modifier = Modifier.widthIn(max = DesignTokens.Layout.albumTileDp),
+                modifier = Modifier.weight(1f, fill = false).widthIn(max = DesignTokens.Layout.albumTileDp),
             )
             SvgPathIcon(
                 pathData = "M2 7l10 10 10-10",

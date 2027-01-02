@@ -734,12 +734,12 @@ fun SearchScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Text(
-                    text = "搜索",
-                    color = palette.inkBright,
+                val titleStyle = TextStyle(
                     fontSize = DesignTokens.TypeSize.displayLarge,
+                    lineHeight = DesignTokens.TypeSize.displayLargeLineHeight,
                     fontWeight = FontWeight.Bold,
                 )
+                Text("搜索", color = palette.inkBright, style = titleStyle, modifier = Modifier.wholeLine(titleStyle))
                 Box(
                     modifier = Modifier
                         .height(DesignTokens.Layout.chipHeightDp)
@@ -814,7 +814,7 @@ fun SearchScreen(
                     if (query.isNotEmpty()) {
                         Box(
                             modifier = Modifier
-                                .size(DesignTokens.Layout.folderTouchDp)
+                                .size(touchSize)
                                 .clip(CircleShape)
                                 .iconButton("清空搜索") {
                                     query = ""
@@ -1056,6 +1056,8 @@ fun SearchScreen(
                                 ) {
                                     Text(
                                         text = label,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                        maxLines = 1,
                                         color = if (selected) palette.inkBright else palette.ink2,
                                         fontSize = DesignTokens.TypeSize.body,
                                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,

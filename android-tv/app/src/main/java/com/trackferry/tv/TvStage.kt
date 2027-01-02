@@ -45,13 +45,13 @@ import androidx.tv.material3.Text
 internal enum class TvGlyph {
     Back, Play, Pause, Previous, Next, Shuffle, Repeat, RepeatOne, Order, Volume,
     Queue, Favorite, Home, Discover, Search, Profile, Add, Lyrics, Lock, Settings,
-    About, Close, Talk, Speaker, Screen, Download,
+    About, Close, Talk, Speaker, Screen, Download, Equalizer, Car, Link,
     Folder, FolderTree, Chart, Library, Globe, Filter, Sort, SaveList, ChevronLeft, ChevronRight, ChevronUp, More, Film, Back10, Ahead10, Swap,
 }
 
 /** 只有图标的按钮。[main] 是播放键：和网页一样没有底，靠图标大一圈；记号同 [lightMark]。 */
 @Composable
-internal fun GlyphButton(label: String, glyph: TvGlyph, modifier: Modifier = Modifier, size: Dp = 38.dp, main: Boolean = false,
+internal fun GlyphButton(label: String, glyph: TvGlyph, modifier: Modifier = Modifier, size: Dp = ButtonLook.Plain.height, main: Boolean = false,
                          selected: Boolean = false, enabled: Boolean = true, icon: Dp = if (main) size * .62f else if (size >= 44.dp) 23.dp else 18.dp, onClick: () -> Unit) {
     val (focused, light) = rememberFocusLight()
     Surface(
@@ -75,7 +75,11 @@ internal fun GlyphButton(label: String, glyph: TvGlyph, modifier: Modifier = Mod
                 focused || main -> Ink
                 else -> Ink.copy(alpha = .72f)
             }
-            StageIcon(glyph, Modifier.size(icon), tint)
+            if (LocalGlassEffects.current && (glyph == TvGlyph.Play || glyph == TvGlyph.Pause)) {
+                androidx.compose.animation.Crossfade(glyph, animationSpec = androidx.compose.animation.core.tween(140), label = "PlayPause") {
+                    StageIcon(it, Modifier.size(icon), tint)
+                }
+            } else StageIcon(glyph, Modifier.size(icon), tint)
         }
     }
 }
@@ -284,6 +288,25 @@ internal fun StageIcon(glyph: TvGlyph, modifier: Modifier = Modifier, color: Col
                 }, color.copy(alpha = color.alpha * 0.72f), style = thinStroke)
             }
 
+            TvGlyph.Equalizer -> {
+                for ((x, y) in listOf(5f to 15f, 12f to 8f, 19f to 13f)) {
+                    line(x, 3f, x, y - 2f)
+                    line(x, y + 2f, x, 21f)
+                    circle(x, y, 2f, s = stroke)
+                }
+            }
+            TvGlyph.Car -> {
+                roundRect(3f, 10f, 18f, 8f, 2f)
+                path(5f, 10f, 7f, 5f, 17f, 5f, 19f, 10f)
+                for (x in listOf(6f, 18f)) {
+                    line(x, 18f, x, 20f)
+                    circle(x, 14f, 1f, fill = true)
+                }
+            }
+            TvGlyph.Link -> {
+                line(8f, 12f, 16f, 12f)
+                for (x in listOf(3f, 13f)) roundRect(x, 8f, 8f, 8f, 4f)
+            }
             TvGlyph.Chart -> {
                 roundRect(4f, 12.2f, 3.6f, 7.6f, 1.3f, fill = false)
                 roundRect(10.2f, 5.2f, 3.6f, 14.6f, 1.3f, fill = false)
@@ -507,12 +530,12 @@ internal fun RowActionIcon(
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1f, pressedScale = .96f),
     ) {
         Row(
-            Modifier.height(38.dp.forTouch(LocalCarFrame.current)).widthIn(min = 38.dp.forTouch(LocalCarFrame.current)).padding(horizontal = 10.dp),
+            Modifier.height(ButtonLook.Plain.height.forTouch(LocalCarFrame.current)).widthIn(min = ButtonLook.Plain.height.forTouch(LocalCarFrame.current)).padding(horizontal = 10.dp),
             horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             StageIcon(glyph, Modifier.size(17.dp), fg)
-            if (text.isNotEmpty()) Text(text, color = Ink.copy(alpha = if (focused) 1f else .8f), fontSize = 12.sp, maxLines = 1, softWrap = false)
+            if (text.isNotEmpty()) FitText(text, color = Ink.copy(alpha = if (focused) 1f else .8f), fontSize = 12.sp)
         }
     }
 }

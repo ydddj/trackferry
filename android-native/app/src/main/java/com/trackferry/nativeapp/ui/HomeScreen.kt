@@ -284,7 +284,9 @@ fun HomeScreen(
     val track = playback.currentTrack
     val listen = LocalListening.current
     val library = if (listen) app?.repository?.library?.collectAsState()?.value else null
-    val timer = listen && app?.playbackController?.listening?.sleepPlan?.collectAsState()?.value != null
+    val speakerSleep = LocalSpeakerSleep.current
+    val timer = (listen || speakerSleep != null) &&
+        app?.playbackController?.listening?.sleepPlan?.collectAsState()?.value?.id == playback.outputTargetId
     val playlist = if (listen) app?.playbackController?.playlist else null
     val listenContext = if (listen) resolveListenContext(track, playlist, library?.playlists.orEmpty()) else null
     var randomContextBusy by remember { mutableStateOf(false) }
@@ -640,8 +642,11 @@ fun HomeScreen(
                         }
                     }
 
+                    // 音箱有额外的唤醒和定时按钮，窄屏给设备名留出空间，操作区可横滑。
+                    val foot = if (compactSpacing) Modifier else Modifier.offset(x = DesignTokens.Layout.nowBarCoverRadiusDp)
                     Row(
-                        modifier = if (compactSpacing) Modifier else Modifier.offset(x = DesignTokens.Layout.nowBarCoverRadiusDp),
+                        modifier = if (speakerSleep != null && track != null)
+                            foot.weight(3f, fill = false).horizontalScroll(rememberScrollState()) else foot,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         if (isLocalOutput) {
@@ -685,13 +690,12 @@ fun HomeScreen(
                                 )
                             }
                         }
-                        if (listen) {
-                            Box(Modifier.size(DesignTokens.Layout.chipHeightDp).spec("listen.home.timer")
-                                .semantics { contentDescription = if (timer) "睡眠定时，已开启" else "睡眠定时" }
-                                .clip(CircleShape).clickable(onClick = onOpenSwitchOutputSheet), contentAlignment = Alignment.Center) {
-                                SvgPathIcon("M20.5 14.8A9 9 0 0 1 9.2 3.5a9 9 0 1 0 11.3 11.3ZM15 5h5l-5 5h5",
-                                    if (timer) palette.stone else palette.ink2, size = DesignTokens.Layout.chipRadiusDp)
-                            }
+                        if (listen) SleepButton(null, timer, false, onOpenSwitchOutputSheet)
+                        else if (speakerSleep != null) {
+                            val actions = LocalTrackFerryActions.current
+                            val reading = speakerSleep.reading
+                            SleepButton(activeOutput.name, timer || reading.timer?.running == true,
+                                reading.timer?.state == "failed" || reading.error != null) { actions?.openPlayerPanel(SheetRoute.Sleep) }
                         }
                         if (track != null) {
                             if (!listen) DeckFootIconButton(
@@ -891,11 +895,13 @@ fun HomeScreen(
                     onDismiss = { showLyricPicker = false },
                 )
             }
+            val localCopy = activeOutput.kind == OutputKind.Local &&
+                app?.playbackController?.localCopy?.collectAsState()?.value == track.id
             @Composable
             fun currentQuality(compact: Boolean): String {
                 val remote = if (activeOutput.kind == OutputKind.XiaoAi)
                     app?.networkRepository?.liveState?.collectAsState()?.value?.onDeck(activeOutput.id) else null
-                return track.playbackQuality(songTech, activeOutput.kind, remote, simulation, compact)
+                return track.playbackQuality(songTech, activeOutput.kind, remote, simulation, compact, localCopy)
             }
 
             // 公共曲目音质/来源胶囊与收藏/加歌单/转存操作行（竖屏与平板右栏共用）
@@ -931,7 +937,7 @@ fun HomeScreen(
                         SourceCatalog.sourceDisplayName(playedFrom, resolvedUpstream, sourceCatalog)
                     }
                     val qualityText = currentQuality(compact = true)
-                    val isLosslessTier = !track.isWmaSource(tech) && (tech?.tier == "hires" || tech?.tier == "lossless")
+                    val isLosslessTier = !localCopy && !track.isWmaSource(tech) && (tech?.tier == "hires" || tech?.tier == "lossless")
                     Box(
                         modifier = if (tight) Modifier.weight(1f, fill = false) else Modifier.weight(1f),
                         contentAlignment = Alignment.CenterStart,
@@ -1155,7 +1161,7 @@ fun HomeScreen(
                     when (stage) {
                         PlayerPage.Lyrics -> SongLyrics(forceStartAlign)
                         PlayerPage.Details -> PlayerDetails(
-                            app, track, songTech, currentQuality(compact = false), activeOutput.name, talk, playback.showCommentBubbles, immersive,
+                            app, track, songTech, currentQuality(compact = false), activeOutput.name, playback.outputTargetId, talk, playback.showCommentBubbles, immersive,
                             toggleImmersive = {
                                 immersive = !immersive
                                 changePage(PlayerPage.Lyrics)
@@ -1956,6 +1962,13 @@ private fun BreathingInterludeDots(animate: Boolean) {
 }
 
 @Composable
+internal fun TransportIcon(playing: Boolean, tint: Color, size: Dp, modifier: Modifier = Modifier) {
+    androidx.compose.animation.Crossfade(playing, modifier, animationSpec = tween(140), label = "PlayPause") { pause ->
+        TfVectorIcon(if (pause) TfIcon.Pause else TfIcon.Play, tint, size = size)
+    }
+}
+
+@Composable
 private fun PlayPauseOrbButton(
     isPlaying: Boolean,
     isBuffering: Boolean,
@@ -2081,8 +2094,8 @@ private fun PlayPauseOrbButton(
                 }
             }
         }
-        TfVectorIcon(
-            icon = if (isPlaying) TfIcon.Pause else TfIcon.Play,
+        TransportIcon(
+            playing = isPlaying,
             tint = palette.inkBright,
             size = DesignTokens.Layout.controlMainGlyphDp,
             modifier = Modifier.graphicsLayer {
@@ -2198,6 +2211,23 @@ internal fun MiniWaveBars(isPlaying: Boolean, tint: Color) {
 }
 
 @Composable
+internal fun SleepButton(speaker: String?, active: Boolean, failed: Boolean, open: () -> Unit) {
+    val palette = LocalPalette.current
+    val label = speaker?.let { "$it 睡眠定时" } ?: "睡眠定时"
+    Box(Modifier.size(DesignTokens.Layout.chipHeightDp)
+        .spec(if (speaker == null) "listen.home.timer" else "speaker.sleep-timer.open")
+        .semantics { contentDescription = when {
+            failed -> "$label，未确认"
+            active -> "$label，已开启"
+            else -> label
+        } }
+        .clip(CircleShape).clickable(role = Role.Button, onClick = open), contentAlignment = Alignment.Center) {
+        SvgPathIcon("M20.5 14.8A9 9 0 0 1 9.2 3.5a9 9 0 1 0 11.3 11.3ZM15 5h5l-5 5h5",
+            if (failed) palette.errorInk() else if (active) palette.stone else palette.ink2, size = DesignTokens.Layout.chipRadiusDp)
+    }
+}
+
+@Composable
 private fun DeckFootIconButton(
     icon: TfIcon,
     label: String,
@@ -2251,7 +2281,7 @@ private fun DeckFootCommentButton(
     }
     Box(
         modifier = Modifier
-            .size(44.dp)
+            .size(DesignTokens.Layout.chipHeightDp)
             .clip(CircleShape)
             .glass(palette, if (active) GlassLayer.Selected else GlassLayer.Quiet)
             .alpha(if (ready || failed) 1f else 0.45f)
@@ -2290,7 +2320,7 @@ private fun DeckFootHistoryButton(
     val palette = LocalPalette.current
     Box(
         modifier = Modifier
-            .size(44.dp)
+            .size(DesignTokens.Layout.chipHeightDp)
             .clip(CircleShape)
             .semantics { contentDescription = label }
             .clickable(role = Role.Button, onClick = onClick),

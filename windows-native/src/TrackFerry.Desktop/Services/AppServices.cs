@@ -37,6 +37,8 @@ public sealed partial class AppServices : IDisposable
         public float EqStereoWidth { get; set; } = 1.0f;
         /// <summary>10 段起的整套音效设置；为空说明是旧版 5 段配置，读取时按预设名迁移。</summary>
         public EqSettings? Eq { get; set; }
+        public ReplayGainMode GainMode { get; set; }
+        public int CrossfadeMs { get; set; }
         public string LyricsColorPresetId { get; set; } = "tidal";
         public float LyricsFontSize { get; set; } = 30f;
         public bool LyricsSingleLine { get; set; } = false;
@@ -103,6 +105,7 @@ public sealed partial class AppServices : IDisposable
     public bool CanSettings => IsSandboxMode || CanUseHomeControl && CurrentMe.Can.Settings;
     public bool CanManageAnyAlarm => IsSandboxMode || CanUseHomeControl && CurrentMe.Can.CanManageAnyAlarm;
     public bool CanManageSpeakerAlarm(string deviceId) => IsSandboxMode || CanUseHomeControl && CurrentMe.Can.CanManageSpeakerAlarm(deviceId);
+    internal SettingsAccess SettingsAccess => new(CurrentMe, CanUseHomeControl, CanSettings, CanManageAnyAlarm, IsSandboxMode);
     public bool IsLocalPlayer => !IsSandboxMode && CurrentMe.IsLocalPlayer;
     private readonly SemaphoreSlim _modeChange = new(1, 1);
     private int _rechecking;
@@ -142,6 +145,16 @@ public sealed partial class AppServices : IDisposable
         _shortcuts.Clear();
         Hotkeys?.Refresh();
         SaveLocalPrefs();
+    }
+
+    // 播放页的这两项只在本次运行生效，和桌面悬窗各自独立。
+    internal double StageLyricSize { get; private set; } = 23;
+    internal bool ShowStageTranslation { get; private set; } = true;
+    internal void ChangeStageLyrics(int step = 0, bool? translation = null)
+    {
+        StageLyricSize = Math.Clamp(StageLyricSize + step, 18, 32);
+        ShowStageTranslation = translation ?? ShowStageTranslation;
+        StageChanged?.Invoke(this, EventArgs.Empty);
     }
 
     private string _stageCoverStyle = "cover";
@@ -230,6 +243,15 @@ public sealed partial class AppServices : IDisposable
     private bool _hotCommentsEnabled = true;
     private OnlineSearchPreferences _onlineSearch = new();
     private PreloadOptions _preload = new();
+    private ReplayGainMode _gainMode;
+    private int _crossfadeMs;
+
+    internal void SetPlaybackEffects(ReplayGainMode mode, int fadeMs)
+    {
+        AudioEngine.ReplayGainMode = _gainMode = mode;
+        AudioEngine.CrossfadeMs = _crossfadeMs = Math.Clamp(fadeMs, 0, 8000);
+        SaveLocalPrefs();
+    }
 
     internal void SetPreload(PreloadOptions options)
     {
@@ -347,6 +369,7 @@ public sealed partial class AppServices : IDisposable
         Directory.CreateDirectory(dataDir);
 
         CoreRepository = new CoreMusicRepository(dataDir, Environment.MachineName, RouteManager, SandboxRepository);
+        CoreRepository.HandoffFailed += PresentFailure;
         CoreRepository.HomeControlAllowed = false;
         CoreRepository.TokenRevoked += (_, reason) => HandleTokenRevoked(reason);
 
@@ -365,9 +388,12 @@ public sealed partial class AppServices : IDisposable
                 return (cache.CachedPath, cache.CachePath, CoreRepository.GetStreamBearer(uri));
             });
         AudioEngine.ApplyDsp(Eq);
+        AudioEngine.ReplayGainMode = _gainMode;
+        AudioEngine.CrossfadeMs = _crossfadeMs;
         SpectrumReader = new AudioSpectrumReader(AudioEngine);
         PlaybackStore = new PlaybackStore(AudioEngine, ActiveRepository, RouteManager, ApiClient);
         PlaybackStore.CurrentTrackChanged += (_, _) => SchedulePlaybackSessionSave();
+        PlaybackStore.OfflinePlaybackUnavailable += message => MainWindow?.ShowToast(message);
         PlaybackStore.PropertyChanged += (_, args) =>
         {
             if (args.PropertyName is nameof(PlaybackStore.IsPlaying) or nameof(PlaybackStore.PlaybackMode) or nameof(PlaybackStore.QueueRevision))
@@ -458,6 +484,7 @@ public sealed partial class AppServices : IDisposable
         if (e.Mode == Microsoft.Win32.PowerModes.Resume)
         {
             ScheduleRouteRecheck(delayMs: 1200);
+            OnUi(() => MainWindow?.RefreshSleepTimer());
         }
         else if (e.Mode == Microsoft.Win32.PowerModes.Suspend) OnUi(Mv.Halt);
     }
@@ -493,6 +520,7 @@ public sealed partial class AppServices : IDisposable
         var nextBase = RouteManager.ActiveBaseUrl;
         if (client is null || !ReferenceEquals(ApiClient, client) || string.IsNullOrWhiteSpace(nextBase)) return;
         if (!client.UpdateBaseUrl(nextBase)) return;
+        MainWindow?.RefreshSleepTimer();
         try
         {
             client.StopLiveStream();
@@ -536,8 +564,14 @@ public sealed partial class AppServices : IDisposable
 
     public async Task EnterSandboxModeAsync()
     {
-        Interlocked.Increment(ref _connectionEpoch);
+        var epoch = Interlocked.Increment(ref _connectionEpoch);
         StopReconnectLoop();
+        if (!IsSandboxMode)
+        {
+            SavePlaybackSessionNow();
+            await PlaybackStore.ResetAccountAsync();
+            if (epoch != Volatile.Read(ref _connectionEpoch)) return;
+        }
         LeaveMv();
         LiveApiClient?.Dispose();
         LiveApiClient = null;
@@ -552,7 +586,7 @@ public sealed partial class AppServices : IDisposable
         PlaybackStore.SwitchRepository(ActiveRepository, RouteManager, ApiClient);
 
         var tracks = await SandboxRepository.GetLibraryTracksAsync();
-        if (PlaybackStore.CurrentTrack is null && tracks.Count > 0)
+        if (epoch == Volatile.Read(ref _connectionEpoch) && PlaybackStore.CurrentTrack is null && tracks.Count > 0)
         {
             // 启动仅载入队列、封面与歌词保持暂停就绪，绝不未经用户点击自动发声
             await PlaybackStore.PrepareQueueAsync(tracks, 0);
@@ -642,8 +676,13 @@ public sealed partial class AppServices : IDisposable
         CoreRepository.HomeControlAllowed = false;
         PlaybackStore.SetHomeControlAllowed(false);
         LiveApiClient = connectedClient;
+        connectedClient.Failure += report => { if (IsCurrent(connectedClient)) PresentFailure(report); };
         LiveApiClient.TokenRevoked += (sender, reason) => { if (ReferenceEquals(sender, ApiClient)) HandleTokenRevoked(reason); };
         LiveApiClient.ExperienceChanged += OnExperienceChanged;
+        LiveApiClient.LiveConnected += (sender, _) => OnUi(() =>
+        {
+            if (sender is HttpTrackFerryApiClient current && IsCurrent(current)) MainWindow?.RefreshSleepTimer();
+        });
         LiveApiClient.NetworkChanged += OnNetworkChanged;
         LiveApiClient.PlaybackSourcesChanged += (sender, _) =>
         {
@@ -660,7 +699,8 @@ public sealed partial class AppServices : IDisposable
         ActiveRepository = CoreRepository;
         ApiClient = LiveApiClient;
         CurrentMe = ClientMeInfo.Unconfirmed;
-        if (previous.User.Id > 0 && (previous.User.Id != permissions.User.Id || previous.ServerId != permissions.ServerId))
+        if (PlaybackStore.Repository.IsSandboxMode ||
+            previous.User.Id > 0 && (previous.User.Id != permissions.User.Id || previous.ServerId != permissions.ServerId))
             await PlaybackStore.ResetAccountAsync();
         if (!IsCurrent(connectedClient)) return (NetworkRouteKind.Disconnected, "账号已变化，请重新连接", false);
         PlaybackStore.SwitchRepository(ActiveRepository, RouteManager, ApiClient);
@@ -778,7 +818,7 @@ public sealed partial class AppServices : IDisposable
                 HandleTokenRevoked("账号已变化，请重新登录");
                 return;
             }
-            if (next.ExperienceMode != CurrentMe.ExperienceMode || next.CanChangeMode != CurrentMe.CanChangeMode ||
+            if (!SettingsAccess.SamePermissions(CurrentMe, next) ||
                 client.HomeControlAllowed != next.CanUseHomeControl)
                 await ApplyIdentityAsync(client, next, CurrentMe);
         }
@@ -1125,6 +1165,8 @@ public sealed partial class AppServices : IDisposable
             _libraryKinds = dto.LibraryKinds;
             _libraryServer = dto.LibraryServer;
             _preload = dto.Preload?.Sanitized() ?? new();
+            _gainMode = Enum.IsDefined(dto.GainMode) ? dto.GainMode : ReplayGainMode.Off;
+            _crossfadeMs = Math.Clamp(dto.CrossfadeMs, 0, 8000);
             _onlineSearch = dto.OnlineSearch is { ShowRestrictedFor: not null } search ? search : new();
             _waterStageEnabled = dto.WaterStageEnabled;
             Eq = dto.Eq is { } saved
@@ -1162,6 +1204,8 @@ public sealed partial class AppServices : IDisposable
                 LibraryServer = _libraryServer,
                 OnlineSearch = _onlineSearch,
                 Preload = _preload,
+                GainMode = _gainMode,
+                CrossfadeMs = _crossfadeMs,
                 WaterStageEnabled = _waterStageEnabled,
                 Eq = Eq with { Bypassed = false },
                 LyricsColorPresetId = LyricsColorPresetId,
@@ -1254,6 +1298,12 @@ public sealed partial class AppServices : IDisposable
         TrayIcon.IsDesktopLyricsVisible = DesktopLyricsWindow.IsVisible;
         TrayIcon.IsDesktopLyricsLocked = DesktopLyricsWindow.IsLocked;
     }
+
+    private void PresentFailure(Diagnosis report) => OnUi(() =>
+    {
+        if (MainWindow?.Content?.XamlRoot is { } root)
+            Controls.DiagnosisPanel.Show(root, report);
+    });
 
     public async Task RefreshBrandAsync(ITrackFerryApiClient? client = null)
     {

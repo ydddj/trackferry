@@ -1,5 +1,6 @@
 package com.trackferry.nativeapp.ui
 
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -397,14 +398,14 @@ private fun computeAlarmPreviews(
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun SpeakersAlarmsPage(onBack: () -> Unit, onLinkAccount: () -> Unit = {}, onOpenSettings: () -> Unit = {}) {
+fun SpeakersAlarmsPage(onBack: () -> Unit, onLinkAccount: () -> Unit = {}, onOpenSettings: () -> Unit = {}, initial: String = "") {
     val palette = LocalPalette.current
     val context = LocalContext.current
     val app = remember(context) { context.applicationContext as? TrackFerryApp }
     val speakerSession = remember(app) { app?.networkRepository?.ListSession() }
     val scope = rememberCoroutineScope()
     val currentMe by (app?.currentMe?.collectAsState() ?: remember { mutableStateOf(com.trackferry.nativeapp.model.ClientMeInfo()) })
-    var activeTab by remember(currentMe.canSettings) { mutableStateOf(if (currentMe.canSettings) "speakers" else "alarms") } // "speakers" | "alarms"
+    var activeTab by remember(currentMe.canSettings) { mutableStateOf(if (currentMe.canSettings && initial != "alarms") "speakers" else "alarms") } // "speakers" | "alarms"
     var toastSeq by remember { mutableIntStateOf(0) }
     var pageToast by remember { mutableStateOf<SpeakerToast?>(null) }
     fun say(text: String, tone: String = "ok") {
@@ -419,6 +420,7 @@ fun SpeakersAlarmsPage(onBack: () -> Unit, onLinkAccount: () -> Unit = {}, onOpe
     }
     // 小米账号有没有关联、要不要重新登录；没读到时是空，不乱提示
     var accountLinked by remember { mutableStateOf<Boolean?>(null) }
+    var loginDiagnosis by remember { mutableStateOf<String?>(null) }
     var accountRelink by remember { mutableStateOf(false) }
     var lastSync by remember { mutableStateOf<JSONObject?>(null) }
     var justSynced by remember { mutableStateOf(false) }
@@ -430,7 +432,8 @@ fun SpeakersAlarmsPage(onBack: () -> Unit, onLinkAccount: () -> Unit = {}, onOpe
     var calendarError by remember { mutableStateOf("") }
     var refreshingCalendar by remember { mutableStateOf(false) }
     var grantsOpen by remember { mutableStateOf(false) }
-    var aiSheetOpen by remember { mutableStateOf(false) }
+    var aiSheetOpen by remember { mutableStateOf(initial.startsWith("ai") && currentMe.canSettings) }
+    var aiTab by remember { mutableStateOf(initial.substringAfter("ai-", "model")) }
     var aiEnabled by remember { mutableStateOf(false) }
     var aiEnabledCount by remember { mutableStateOf(0) }
     var aiPhrase by remember { mutableStateOf("超级变化形态") }
@@ -652,6 +655,7 @@ fun SpeakersAlarmsPage(onBack: () -> Unit, onLinkAccount: () -> Unit = {}, onOpe
     fun applyAccountJson(root: JSONObject) {
         val account = root.optJSONObject("account") ?: return
         accountLinked = account.optBoolean("linked", false)
+        loginDiagnosis = account.optJSONObject("diagnosis")?.toString()
         accountRelink = account.optBoolean("relink_required", false)
         lastSync = account.optJSONObject("last_sync")
     }
@@ -848,6 +852,41 @@ fun SpeakersAlarmsPage(onBack: () -> Unit, onLinkAccount: () -> Unit = {}, onOpe
     )
     val selectedTabLabel = if (activeTab == "speakers") tabLabels[0] else tabLabels[1]
 
+    val stereoSection: @Composable () -> Unit = {
+        StereoPairsSectionCard(
+            speakers = speakers,
+            pairs = stereoPairs,
+            deletingId = stereoDeletingId,
+            onCreate = {
+                stereoEditingPair = null
+                stereoLabOpen = true
+            },
+            onEdit = { pair ->
+                stereoEditingPair = pair
+                stereoLabOpen = true
+            },
+            onDelete = { pair ->
+                if (!AdminApiHelper.isLive(app)) {
+                    stereoPairs.removeAll { it.id == pair.id }
+                    say("已解散「${pair.name}」，两台音箱恢复独立接管", "ok")
+                } else {
+                    stereoDeletingId = pair.id
+                    scope.launch {
+                        AdminApiHelper.requestJson(app, "DELETE", "/api/stereo/${pair.id}")
+                            .onSuccess {
+                                stereoPairs.removeAll { it.id == pair.id }
+                                say("已解散「${pair.name}」，两台音箱恢复独立接管", "ok")
+                                AdminApiHelper.requestJson(app, "GET", "/api/stereo").onSuccess { applyStereoJson(it) }
+                            }
+                            .onFailure { err ->
+                                say(err.message?.takeIf { it.isNotBlank() } ?: "解散组合失败", "bad")
+                            }
+                        stereoDeletingId = null
+                    }
+                }
+            },
+        )
+    }
     val listState = rememberLazyListState()
     val scrolled by remember {
         derivedStateOf { listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 48 }
@@ -944,6 +983,7 @@ fun SpeakersAlarmsPage(onBack: () -> Unit, onLinkAccount: () -> Unit = {}, onOpe
             }
 
             if (activeTab == "speakers" && currentMe.canSettings) {
+                if (initial == "stereo") item(key = "spk_stereo_pairs") { stereoSection() }
                 val present = speakers.filter { it.inAccount }
                 val synced = if (lastSync != null || justSynced) syncNoticeOf(lastSync, present.size) else null
                 val notices = listOfNotNull(
@@ -956,6 +996,7 @@ fun SpeakersAlarmsPage(onBack: () -> Unit, onLinkAccount: () -> Unit = {}, onOpe
                 )
                 if (notices.isNotEmpty()) item(key = "spk_notices") {
                     Column(verticalArrangement = Arrangement.spacedBy(DesignTokens.Layout.dockBottomMarginDp)) {
+                        if (accountRelink) DiagnosisLink(loginDiagnosis)
                         for (n in notices) SpeakerNoticeCard(n) { if (n.go == SpeakerNoticeGo.Link) onLinkAccount() else onOpenSettings() }
                     }
                 }
@@ -988,41 +1029,7 @@ fun SpeakersAlarmsPage(onBack: () -> Unit, onLinkAccount: () -> Unit = {}, onOpe
                     }
                 }
 
-                item(key = "spk_stereo_pairs") {
-                    StereoPairsSectionCard(
-                        speakers = speakers,
-                        pairs = stereoPairs,
-                        deletingId = stereoDeletingId,
-                        onCreate = {
-                            stereoEditingPair = null
-                            stereoLabOpen = true
-                        },
-                        onEdit = { pair ->
-                            stereoEditingPair = pair
-                            stereoLabOpen = true
-                        },
-                        onDelete = { pair ->
-                            if (!AdminApiHelper.isLive(app)) {
-                                stereoPairs.removeAll { it.id == pair.id }
-                                say("已解散「${pair.name}」，两台音箱恢复独立接管", "ok")
-                            } else {
-                                stereoDeletingId = pair.id
-                                scope.launch {
-                                    AdminApiHelper.requestJson(app, "DELETE", "/api/stereo/${pair.id}")
-                                        .onSuccess {
-                                            stereoPairs.removeAll { it.id == pair.id }
-                                            say("已解散「${pair.name}」，两台音箱恢复独立接管", "ok")
-                                            AdminApiHelper.requestJson(app, "GET", "/api/stereo").onSuccess { applyStereoJson(it) }
-                                        }
-                                        .onFailure { err ->
-                                            say(err.message?.takeIf { it.isNotBlank() } ?: "解散组合失败", "bad")
-                                        }
-                                    stereoDeletingId = null
-                                }
-                            }
-                        },
-                    )
-                }
+                if (initial != "stereo") item(key = "spk_stereo_pairs") { stereoSection() }
 
                 // 已不在账号中的单独一组（对齐 Speakers.tsx）
                 val gone = speakers.filter { !it.inAccount }
@@ -1042,7 +1049,7 @@ fun SpeakersAlarmsPage(onBack: () -> Unit, onLinkAccount: () -> Unit = {}, onOpe
                     Text(
                         text = buildAnnotatedString {
                             append("多久读一次音箱、没人说话时放慢、夜里睡眠时段，在")
-                            withStyle(SpanStyle(color = palette.ink2, textDecoration = TextDecoration.Underline)) { append("设置 → 听歌识别") }
+                            withStyle(SpanStyle(color = palette.ink2, textDecoration = TextDecoration.Underline)) { append("设置 → 小爱音箱 → 听歌识别") }
                             append("。常被小米限流时调长间隔。")
                         },
                         color = palette.ink3,
@@ -1210,6 +1217,7 @@ fun SpeakersAlarmsPage(onBack: () -> Unit, onLinkAccount: () -> Unit = {}, onOpe
             SpeakerSettingsDialog(
                 speaker = activeSpeaker,
                 canEditWma = canEditWma,
+                refreshed = { scope.launch { AdminApiHelper.requestJson(app, "GET", "/api/devices").onSuccess { applyDevicesJson(it) } } },
                 busy = speakerPatchBusy,
                 errorText = speakerDialogError,
                 onDismiss = {
@@ -1317,8 +1325,10 @@ fun SpeakersAlarmsPage(onBack: () -> Unit, onLinkAccount: () -> Unit = {}, onOpe
             AiModeConfigSheet(
                 speakers = speakers,
                 initialSpeakerId = aiSpeakerId.orEmpty(),
+                initialTab = aiTab,
                 onDismiss = {
                     aiSheetOpen = false
+                    aiTab = "model"
                     aiSpeakerId = null
                 },
                 onSaved = { enabled, count, phrase ->
@@ -2700,6 +2710,7 @@ private fun SpeakerSettingsDialog(
     busy: Boolean = false,
     errorText: String? = null,
     onDismiss: () -> Unit,
+    refreshed: () -> Unit,
     onPatchField: (field: String, value: Any, optimistic: SpeakerDeviceState, onDone: (Boolean, String) -> Unit) -> Unit,
     onOpenAI: () -> Unit,
     onDelete: () -> Unit,
@@ -2833,14 +2844,14 @@ private fun SpeakerSettingsDialog(
                 if (speaker.mode != "off" && speaker.usesMusicApi) {
                     Column(verticalArrangement = Arrangement.spacedBy(DesignTokens.Layout.sheetHandleHeightDp)) {
                         Text("带屏默认封面（可选）", color = palette.ink2, fontSize = DesignTokens.TypeSize.caption)
-                        Row(
+                        FlowRow(
                             modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
+                            itemVerticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(DesignTokens.Layout.trackCoverRadiusDp),
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .weight(1f)
+                                    .weight(1f).widthIn(min = DesignTokens.Layout.albumTileDp)
                                     .heightIn(min = DesignTokens.Layout.sheetHandleWidthDp)
                                     .clip(inputShape)
                                     .glass(palette, GlassLayer.Field)
@@ -2849,7 +2860,7 @@ private fun SpeakerSettingsDialog(
                                 contentAlignment = Alignment.CenterStart,
                             ) {
                                 if (coverDraft.isEmpty()) {
-                                    Text("留空使用默认编号", color = palette.ink3, fontSize = DesignTokens.TypeSize.caption)
+                                    ControlHint("留空用默认编号")
                                 }
                                 BasicTextField(
                                     value = coverDraft,
@@ -2909,7 +2920,7 @@ private fun SpeakerSettingsDialog(
                 }
 
                 SpeakerSquareBtn(text = "配置这台音箱的 AI 问答", primary = false, small = true, onClick = onOpenAI)
-                if (speaker.mode != "off" && speaker.watchState != "unsupported") SpeakerTestPanel(speaker)
+                if (speaker.mode != "off" && speaker.watchState != "unsupported") SpeakerTestPanel(speaker, refreshed)
             }
         }
     }

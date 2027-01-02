@@ -5,6 +5,8 @@ import { api, ApiError, shelfList, type ShelfPage, type Album, type Artist, type
 import { useSession } from '../session';
 import { useOnNow } from '../onNow';
 import { Cover } from '../components/Cover';
+import { Filter } from '../components/Filter';
+import { within } from '../search-results';
 import { AcquireAll, AcquireQueue, acquireChanged, downloadIcon, useAcquire } from '../components/Acquire';
 import { EditableListCover, ListCover } from '../components/ListCover';
 import { PlaylistExportButton, PlaylistImportButton, PlaylistImportSheet } from '../components/PlaylistTransfer';
@@ -343,12 +345,6 @@ function PlaylistsPage({ devices, navigate }: { devices: Device[]; navigate: Nav
   );
 }
 
-export function Filter({ q, setQ, label }: { q: string; setQ: (q: string) => void; label: string }) {
-  return <label className="filter"><svg viewBox="0 0 20 20" width="17" height="17" aria-hidden="true"><circle cx="8.5" cy="8.5" r="6" fill="none" stroke="currentColor" strokeWidth="1.8" /><path d="M13 13l5 5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" /></svg><input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder={label} aria-label={label} autoComplete="off" /></label>;
-}
-
-const within = (ts: Track[], q: string) => { const k = q.trim().toLowerCase(); return k ? ts.filter((t) => `${t.title} ${t.artist} ${t.album}`.toLowerCase().includes(k)) : ts; };
-
 function FavoritesPage({ devices, navigate }: { devices: Device[]; navigate: Nav }) {
   useEffect(() => { keepNext = true; }, []);
   useBackdrop();
@@ -541,7 +537,7 @@ function PlaylistPage({ guid, devices, navigate }: { guid: string; devices: Devi
               : editing === 'managers' ? (
                 <>
                   <p className="muted">勾选可以删歌、改名、删歌单的家庭成员；不勾选任何成员时所有人都能删改。{!list.local && '注意：该歌单存在曲库服务器上，在对方 App 中直接删歌、删歌单无法拦截。'}</p>
-                  {allUsers.length === 0 ? <p className="muted">还没有家庭成员，请先在「设置 → 家庭成员」添加。</p> : (
+                  {allUsers.length === 0 ? <p className="muted">还没有家庭成员，请先在「设置 → 设备与安全 → 家庭成员」添加。</p> : (
                     <div className="check-grid">
                       {allUsers.map((u) => (
                         <label key={u.id} className="check-item" title={`${u.display_name}（${u.username}）`}>
@@ -694,12 +690,12 @@ function Front({ devices, navigate }: { devices: Device[]; navigate: Nav }) {
       {error && <Notice tone="error" title={error} />}
       {!localPlayer() && fn?.feiniu.expired ? (
         <Notice tone="error" title="飞牛音乐的登录已失效">
-          <div className="notice-actions"><button className="btn btn-small" onClick={() => navigate({ page: 'account' })}>重新登录</button></div>
+          <div className="notice-actions"><button className="btn btn-small" onClick={() => navigate({ page: 'account', id: 'feiniu' })}>重新登录</button></div>
         </Notice>
       ) : !videosOnly && !from && !running && lib.tracks === 0 && (
         <Notice tone="warn" title="曲库还是空的">
-          <p>{localPlayer() ? '曲库里还没有歌，可以去搜索已接入的音乐。' : canSettings ? '连接飞牛音乐、Navidrome、Jellyfin 或 Emby，或者把音乐文件夹只读挂载到容器的 /music。' : '请管理员在设置里连接曲库。'}</p>
-          {!localPlayer() && canSettings && <div className="notice-actions"><button className="btn btn-small" onClick={() => navigate({ page: 'account' })}>去设置</button></div>}
+          <p>{localPlayer() ? '曲库里还没有歌，可以去搜索已接入的音乐。' : canSettings ? '连接飞牛音乐、Navidrome、Jellyfin 或 Emby，或者把音乐文件夹只读挂载到容器的 /music。' : '请管理员在「设置 → 曲库 → 曲库来源」连接曲库。'}</p>
+          {!localPlayer() && canSettings && <div className="notice-actions"><button className="btn btn-small" onClick={() => navigate({ page: 'account', id: 'library-sources' })}>去设置</button></div>}
         </Notice>
       )}
 
@@ -1049,7 +1045,7 @@ function ArtistPage({ name, devices, navigate }: { name: string; devices: Device
     <article className="artist">
       <Back navigate={navigate} title="歌手" />
       <header className="artist-head">
-        <Cover key={lead?.cover} className="hero" cover={lead?.cover} title={name} size={600} eager />
+        <Cover className="hero" cover={lead?.cover} title={name} size={600} eager />
         <div><h1>{name}</h1>{tracks && <p className="album-by"><span className="num">{tracks.length.toLocaleString('zh-CN')} 首，{list.length} 张专辑</span>{tracks.length > 0 && <Play what={from} title={`${name}的歌`} devices={devices} label="播放这位歌手" />}</p>}</div>
       </header>
       {error && <Notice tone="error" title={error} />}
@@ -1305,7 +1301,7 @@ function FollowNetease({ linked, onDone }: { linked: boolean; onDone: (l?: ListI
             </li>
           ))}</ul>}
         </>
-      ) : <p className="follow-note">在设置里连上网易云账号，就能直接从账号里挑，也能同步“我喜欢的音乐”。</p>}
+      ) : <p className="follow-note">在「设置 → 找歌 → 在线音源」连上网易云账号，就能直接从账号里挑，也能同步“我喜欢的音乐”。</p>}
       <p className="follow-note">只从网易云单向同步，每天刷新一次；这里只能看、不能改。</p>
     </div>
   );

@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"trackferry/internal/audio"
+	"trackferry/internal/diagnosis"
 	"trackferry/internal/feiniu"
 	"trackferry/internal/names"
 	"trackferry/internal/store"
@@ -41,7 +42,10 @@ func localFormat(ext string) string {
 	if ext == ".wma" {
 		return "wma"
 	}
-	return formats[ext]
+	if f := formats[ext]; f != "" {
+		return f
+	}
+	return audio.ExtendedFormat(ext)
 }
 
 func isM3UExt(ext string) bool {
@@ -54,27 +58,29 @@ func isScannableExt(ext string) bool {
 
 // RootReport is one root's share of a scan.
 type RootReport struct {
-	Name       string   `json:"name"` // "" = files directly in the music directory
-	Tracks     int      `json:"tracks"`
-	ByName     int      `json:"by_name"`    // no tags: named after the file
-	Unreadable int      `json:"unreadable"` // files or folders without permission
-	Damaged    int      `json:"damaged"`    // unrecognised contents; indexed by name when possible
-	Error      string   `json:"error,omitempty"`
-	Samples    []string `json:"samples"` // a few unreadable or damaged paths
-	done       bool
+	Name         string   `json:"name"` // "" = files directly in the music directory
+	Tracks       int      `json:"tracks"`
+	ByName       int      `json:"by_name"`                 // no tags: named after the file
+	Unreadable   int      `json:"unreadable"`              // files or folders without permission
+	Damaged      int      `json:"damaged"`                 // unrecognised contents; indexed by name when possible
+	EncryptedWMA int      `json:"encrypted_wma,omitempty"` // included in Damaged for older clients
+	Error        string   `json:"error,omitempty"`
+	Samples      []string `json:"samples"` // a few unreadable or damaged paths
+	done         bool
 }
 
 // Report describes a scan.
 type Report struct {
-	StartedMS  int64  `json:"started_ms"`
-	FinishedMS int64  `json:"finished_ms,omitempty"`
-	Error      string `json:"error,omitempty"`
-	Added      int    `json:"added"` // new or changed files read
-	Removed    int64  `json:"removed"`
-	Source     string `json:"source,omitempty"` // a server's kind | files | off
-	Total      int    `json:"total,omitempty"`  // songs the server reports
-	CuePending int    `json:"cue_pending,omitempty"`
-	Skipped    int    `json:"skipped,omitempty"` // formats or CUE parts speakers cannot play
+	Diagnosis  *diagnosis.Report `json:"diagnosis,omitempty"`
+	StartedMS  int64             `json:"started_ms"`
+	FinishedMS int64             `json:"finished_ms,omitempty"`
+	Error      string            `json:"error,omitempty"`
+	Added      int               `json:"added"` // new or changed files read
+	Removed    int64             `json:"removed"`
+	Source     string            `json:"source,omitempty"` // a server's kind | files | off
+	Total      int               `json:"total,omitempty"`  // songs the server reports
+	CuePending int               `json:"cue_pending,omitempty"`
+	Skipped    int               `json:"skipped,omitempty"` // formats or CUE parts speakers cannot play
 	// SkippedBy counts them by why: cue, format, dts, broken; SkippedSome names a few of each.
 	SkippedBy   map[string]int      `json:"skipped_by,omitempty"`
 	SkippedSome map[string][]string `json:"skipped_some,omitempty"`
@@ -118,6 +124,13 @@ const settingEmptySince = "library.empty_since"
 // Server prefix → IDs missing from one uncertain scan.
 type missingByServer map[string]map[int64]bool
 
+// FileInspector reads extended formats through the same bounded decoder as
+// playback. Missing decoders never hide a file from clients that can read it.
+type FileInspector interface {
+	Inspect(context.Context, string) (audio.Meta, string, error)
+	Picture(context.Context, string) (string, []byte, error)
+}
+
 // Library is safe for concurrent use.
 type Library struct {
 	dir    string
@@ -127,11 +140,11 @@ type Library struct {
 	// Servers are the music servers that may provide the library; the one switched on does,
 	// and the music directory is then not scanned.
 	Servers       []Server
+	Inspector     FileInspector
 	CueCache      CueCache
-	cueJobs       chan *cueBatch
+	cueWake       chan struct{}
 	cueGeneration atomic.Uint64
-	cueAttempts   map[string]cueAttempt // mu, transient failures still in the verification queue
-	cueAttemptSeq uint64
+	cueLoads      sync.Map // pending generation -> *cueLoad, shared by play, download and preload
 	// FolderBlock says why the music folder cannot serve ("" when it can); nil: it always can.
 	FolderBlock func() string
 
@@ -142,7 +155,7 @@ type Library struct {
 	idx                   *index
 	formatPrefs           FormatPrefs
 	marks                 map[string]bool // favourites kept here, by path; nil: each song's own
-	favoriteDone          map[int64]bool  // favourite versions saved but not yet reached: an earlier one is still on its way
+	publishedChanges      map[int64]bool  // incremental publications waiting for an earlier version
 	combinedMarks         bool
 	onLoad                func(context.Context) // 每次 Load 完成后重算本地收藏等派生标记
 	randomExcluded        map[string]bool       // paths excluded from automatic music
@@ -183,7 +196,7 @@ type Library struct {
 // New returns a Library over dir. Call Run to load the index and keep it fresh.
 func New(dir string, st *store.Store, log *slog.Logger) *Library {
 	return &Library{dir: dir, st: st, log: log, idx: newIndex(nil), trigger: make(chan struct{}, 1), retimed: make(chan struct{}, 1),
-		cueJobs: make(chan *cueBatch, 1), missing: make(missingByServer), mvs: mvState{wake: make(chan struct{}, 1)}}
+		cueWake: make(chan struct{}, 1), missing: make(missingByServer), mvs: mvState{wake: make(chan struct{}, 1)}}
 }
 
 // Dir 返回当前生效的音乐文件夹路径。
@@ -366,12 +379,12 @@ func (l *Library) ChangeMusicDir(ctx context.Context, override, dir string, move
 	if changed {
 		next.version = published
 		if l.marks != nil {
-			next.mark(l.marks, l.combinedMarks)
+			next = l.applyMarks(next)
 		}
 		l.randomCache.index = nil
 		l.idx, l.empty, l.forget, l.last, l.seen = next, time.Time{}, false, nil, 0
 		l.mvs.scope.Add(1)
-		l.reachFavorites()
+		l.advanceVersion()
 	}
 	l.dir, l.loaded = dir, false
 	if setStream != nil {
@@ -425,7 +438,7 @@ func (l *Library) loadSnapshot(ctx context.Context) error {
 	}
 	l.mu.Lock()
 	if l.marks != nil {
-		idx = idx.mark(l.marks, l.combinedMarks)
+		idx = l.applyMarks(idx)
 	}
 	l.randomCache.index = nil
 	if l.idx.version > idx.version {
@@ -433,7 +446,7 @@ func (l *Library) loadSnapshot(ctx context.Context) error {
 		return store.ErrSnapshotChanged
 	}
 	l.idx, l.loaded, l.empty = idx, true, empty
-	l.reachFavorites()
+	l.advanceVersion()
 	l.mu.Unlock()
 	return nil
 }
@@ -776,6 +789,7 @@ func (l *Library) scanAll(ctx context.Context) (bool, error) {
 		l.mvs.mu.Unlock()
 	}()
 	var failures scanFailures
+	before := l.Size()
 	err := l.scan(ctx, &failures)
 	if ctx.Err() == nil {
 		if verr := l.scanMVFolders(ctx); verr != nil && ctx.Err() == nil {
@@ -785,6 +799,11 @@ func (l *Library) scanAll(ctx context.Context) (bool, error) {
 	l.videosChanged()
 	if ctx.Err() != nil || errors.Is(err, context.Canceled) {
 		return false, err
+	}
+	// 大库整轮结束后可能很久不再分配，包括列表读取失败时。
+	// 新旧索引和比对表不再同时使用，只在这里回收并归还一次。
+	if max(before, l.Size()) >= 100_000 {
+		debug.FreeOSMemory()
 	}
 	if err == nil {
 		return failures.timeout, nil // 部分成功时只为超时提前重扫
@@ -813,7 +832,7 @@ func (l *Library) scan(ctx context.Context, failures *scanFailures) (err error) 
 	}
 	rep := &Report{StartedMS: started.UnixMilli(), Source: "files", Roots: []RootReport{}}
 	l.mu.Lock()
-	work := &cueBatch{scanID: id, generation: l.cueGeneration.Add(1), report: rep}
+	generation := l.cueGeneration.Add(1)
 	l.running, l.seen, l.cur = true, 0, rep
 	l.mu.Unlock()
 	defer func() {
@@ -825,20 +844,19 @@ func (l *Library) scan(ctx context.Context, failures *scanFailures) (err error) 
 			state, rep.Error = "failed", err.Error()
 			l.loaded = false
 		}
-		added, removed := rep.Added, rep.Removed // 后台分轨核对也会更新这两个数
+		rep.diagnose(err)
+		added, removed := rep.Added, rep.Removed
 		raw, _ := json.Marshal(rep)
 		l.running, l.cur, l.last = false, nil, rep
 		l.mu.Unlock()
 		if e := l.st.FinishScan(bg, id, state, string(raw), time.Now()); e != nil {
 			l.log.Warn("曲库　同步结果没有存上", "原因", e)
 		}
-		if len(work.tracks) > 0 && ctx.Err() == nil {
-			// Only the latest scan may publish. The worker also checks generation before writing.
+		if ctx.Err() == nil && l.CueCache != nil {
 			select {
-			case <-l.cueJobs:
+			case l.cueWake <- struct{}{}:
 			default:
 			}
-			l.cueJobs <- work
 		}
 		message := "曲库　同步结束"
 		if err == nil && failures.first != nil {
@@ -886,12 +904,12 @@ func (l *Library) scan(ctx context.Context, failures *scanFailures) (err error) 
 			rep.Parts = append(rep.Parts, part)
 			l.mu.Unlock()
 		}
-		err := l.sync(ctx, id, part, srv, missing, work, failures)
+		err := l.sync(ctx, id, part, srv, missing, generation, failures)
 		l.mu.Lock()
 		part.FinishedMS = time.Now().UnixMilli()
 		if part != rep {
+			part.diagnose(err)
 			rep.Total += part.Total
-			rep.CuePending += part.CuePending
 			rep.Added += part.Added
 			rep.Removed += part.Removed
 			rep.Skipped += part.Skipped
@@ -976,7 +994,7 @@ func (l *Library) scan(ctx context.Context, failures *scanFailures) (err error) 
 		mainErr = err // the other folders are read all the same
 	}
 	format, _ := l.st.Setting(ctx, settingFilesFormat)
-	reread := format != filesFormat
+	reread := format != filesFormat && format != "3" && format != "4"
 	videos, err := l.newVideoScan(ctx)
 	if err != nil {
 		return err
@@ -1016,7 +1034,7 @@ func (l *Library) scan(ctx context.Context, failures *scanFailures) (err error) 
 			l.mu.Unlock()
 			continue
 		}
-		if err := l.scanRoot(ctx, id, rep, &rep.Roots[i], known, knownPL, videos, reread, previous); err != nil {
+		if err := l.scanRoot(ctx, id, rep, &rep.Roots[i], known, knownPL, videos, reread, format != filesFormat, previous); err != nil {
 			return err
 		}
 	}
@@ -1043,7 +1061,7 @@ func (l *Library) scan(ctx context.Context, failures *scanFailures) (err error) 
 			return err
 		}
 	}
-	if reread {
+	if format != filesFormat {
 		whole := true
 		for _, rr := range rep.Roots {
 			// A folder that stays unreadable must not make every scan read the whole library
@@ -1187,7 +1205,7 @@ func isAudioReadErr(err error) bool {
 	return errors.As(err, &pe) || errors.As(err, &errno)
 }
 
-func (l *Library) scanRoot(ctx context.Context, id int64, rep *Report, rr *RootReport, known map[string]store.TrackRow, knownPL map[string]store.FolderPlaylistRow, videos *videoScan, reread bool, previous map[string][]store.TrackRow) error {
+func (l *Library) scanRoot(ctx context.Context, id int64, rep *Report, rr *RootReport, known map[string]store.TrackRow, knownPL map[string]store.FolderPlaylistRow, videos *videoScan, reread, refreshPointers bool, previous map[string][]store.TrackRow) error {
 	dir := l.Dir()
 	covers := &folderCovers{file: l.File, known: map[string]string{}}
 	fsCache := &remoteFSCache{}
@@ -1210,13 +1228,16 @@ func (l *Library) scanRoot(ctx context.Context, id int64, rep *Report, rr *RootR
 		}
 		return nil
 	}
-	note := func(p string, denied bool) {
+	note := func(p string, denied bool, cause error) {
 		l.mu.Lock()
 		defer l.mu.Unlock()
 		if denied {
 			rr.Unreadable++
 		} else {
 			rr.Damaged++
+			if errors.Is(cause, audio.ErrEncryptedWMA) {
+				rr.EncryptedWMA++
+			}
 		}
 		if len(rr.Samples) < 5 {
 			rr.Samples = append(rr.Samples, p)
@@ -1231,10 +1252,11 @@ func (l *Library) scanRoot(ctx context.Context, id int64, rep *Report, rr *RootR
 			rootReal = r
 		}
 	}
-	cs := cueScan{l: l, ctx: ctx, scan: id, rep: rep, root: rr, top: top, covers: covers, known: known, previous: previous, reread: reread, note: note}
+	cs := cueScan{l: l, ctx: ctx, scan: id, rep: rep, root: rr, top: top, covers: covers, known: known, previous: previous, reread: reread,
+		note: func(rel string, denied bool) { note(rel, denied, nil) }}
 	noteDenied := func(p, relDir string) {
 		cs.markDirUnreadable(relDir)
-		note(p, true)
+		note(p, true, nil)
 	}
 	err := walkMusic(top, rootReal, cs.folder, func(p string, d fs.DirEntry, werr error) error {
 		if ctx.Err() != nil {
@@ -1290,18 +1312,6 @@ func (l *Library) scanRoot(ctx context.Context, id int64, rep *Report, rr *RootR
 				videos.see(rr.Name, rel, d, fi)
 				return nil
 			}
-			if why := localSkipReason(ext); why != "" {
-				l.mu.Lock()
-				rep.Skipped++
-				if rep.SkippedBy == nil {
-					rep.SkippedBy, rep.SkippedSome = map[string]int{}, map[string][]string{}
-				}
-				rep.SkippedBy[why]++
-				if len(rep.SkippedSome[why]) < 3 {
-					rep.SkippedSome[why] = append(rep.SkippedSome[why], path.Base(rel))
-				}
-				l.mu.Unlock()
-			}
 			return nil
 		}
 		if fi == nil {
@@ -1350,7 +1360,7 @@ func (l *Library) scanRoot(ctx context.Context, id int64, rep *Report, rr *RootR
 				if errors.Is(perr, fs.ErrPermission) || errors.Is(perr, fs.ErrNotExist) {
 					noteDenied(rel, path.Dir(rel))
 				} else {
-					note(rel, false)
+					note(rel, false, perr)
 				}
 				return nil
 			}
@@ -1422,7 +1432,7 @@ func (l *Library) scanRoot(ctx context.Context, id int64, rep *Report, rr *RootR
 		l.seen++
 		l.mu.Unlock()
 		old, ok := known[rel]
-		if ok && !reread && old.Size == fi.Size() && old.MTimeMS == fi.ModTime().UnixMilli() {
+		if ok && !reread && old.Size == fi.Size() && old.MTimeMS == fi.ModTime().UnixMilli() && !(ext == ".strm" && refreshPointers) {
 			// 本地磁盘仍核验 open 权限；FUSE/CD2/网络盘跳过 open，避免重扫引发网盘风控。
 			if !fsCache.checkUnchangedReadable(p, fi) {
 				noteDenied(rel, path.Dir(rel))
@@ -1444,7 +1454,7 @@ func (l *Library) scanRoot(ctx context.Context, id int64, rep *Report, rr *RootR
 				if errors.Is(serr, fs.ErrPermission) || errors.Is(serr, fs.ErrNotExist) {
 					noteDenied(rel, path.Dir(rel))
 				} else {
-					note(rel, false)
+					note(rel, false, serr)
 				}
 				return nil
 			}
@@ -1480,14 +1490,24 @@ func (l *Library) scanRoot(ctx context.Context, id int64, rep *Report, rr *RootR
 			rep.Added++
 			l.mu.Unlock()
 		} else {
-			m, err := readAudioFile(p, ext)
+			var m audio.Meta
+			var err error
+			if audio.ExtendedFormat(ext) != "" && l.Inspector != nil {
+				m, _, err = l.Inspector.Inspect(ctx, p)
+				if err != nil && !isAudioReadErr(err) && !errors.Is(err, fs.ErrPermission) && !errors.Is(err, fs.ErrNotExist) {
+					// The client may have a better decoder. Keep the filename.
+					err = nil
+				}
+			} else {
+				m, err = readAudioFile(p, ext)
+			}
 			if err != nil {
 				if errors.Is(err, fs.ErrPermission) || errors.Is(err, fs.ErrNotExist) ||
-					(ext == ".wma" || len(previous[rel]) > 0) && isAudioReadErr(err) {
+					(ext == ".wma" || audio.ExtendedFormat(ext) != "" || len(previous[rel]) > 0) && isAudioReadErr(err) {
 					noteDenied(rel, path.Dir(rel))
 					return nil
 				}
-				note(rel, false)
+				note(rel, false, err)
 				if ext == ".wma" {
 					return nil // ASF 还可能是视频或加密流，不能只凭文件名收录。
 				}
@@ -1658,13 +1678,61 @@ func walkMusic(root, skipReal string, folder func(string, []fs.DirEntry) error, 
 	return walk(root, namedDirEntry{DirEntry: fs.FileInfoToDirEntry(info), name: filepath.Base(root)})
 }
 
-func localSkipReason(ext string) string {
-	switch ext {
-	case ".dts":
-		return "dts"
-	case ".ape", ".dsf", ".dff", ".wv", ".opus", ".aiff", ".aif", ".mpc":
-		return "format"
-	default:
-		return ""
+func (r *Report) diagnose(err error) {
+	name := "音乐文件夹"
+	skipped, added := r.Skipped, r.Added
+	for _, p := range r.Parts {
+		skipped -= p.Skipped
+		added -= p.Added
 	}
+	if r.Source != "files" && r.Source != "many" {
+		if r.Source != KindFeiniu {
+			return
+		}
+		name = "飞牛音乐"
+	}
+	unreadable, damaged, encrypted, bad := 0, 0, 0, 0
+	for _, root := range r.Roots {
+		unreadable += root.Unreadable
+		damaged += root.Damaged - root.EncryptedWMA
+		encrypted += root.EncryptedWMA
+		if root.Error != "" {
+			bad++
+		}
+	}
+	if err == nil && unreadable+damaged+encrypted+skipped+bad == 0 {
+		return
+	}
+	proof := fmt.Sprintf("%d ms · 新增或更新 %d 首，跳过 %d 首，无法读取 %d 项，内容异常 %d 项，目录报错 %d 个。", r.FinishedMS-r.StartedMS, added, skipped, unreadable, damaged, bad)
+	if encrypted > 0 {
+		proof += fmt.Sprintf(" %d 个 WMA 文件已加密，无法播放。", encrypted)
+	}
+	reason, advice := "同步未完成", "对照本次记录，重新同步后比较新增和跳过的数量。"
+	code := "L01"
+	switch {
+	case errors.Is(err, fs.ErrPermission) || unreadable > 0:
+		reason, advice = "有内容无法读取", "给 TrackFerry 运行账号授予对应目录的读取和进入权限，再同步。"
+	case err != nil:
+		why := syncReason(err)
+		if why != syncOther {
+			reason += " · " + why
+		}
+		if why == "授权失败" {
+			advice = "在「飞牛音乐」重新连接，使用有音乐库读取权限的账号。"
+		}
+	case skipped > 0:
+		code, reason, advice = "L02", fmt.Sprintf("本轮跳过 %d 首", skipped), "对照未收录清单，把跳过的歌另存为独立 MP3，再同步。"
+		for _, key := range []string{"format", "dts", "broken", "cue"} {
+			if n := r.SkippedBy[key]; n > 0 {
+				proof += fmt.Sprintf(" %s %d", skipReason(key), n)
+			}
+		}
+	case damaged > 0:
+		reason, advice = "读到无法识别的文件内容", "用本机播放器打开明细中的文件，能完整播放再导出 MP3。"
+	case encrypted > 0:
+		reason, advice = "里有加密的 WMA 文件，无法播放", "换用未加密的音频文件，再扫描音乐文件夹。"
+	default:
+		reason = "有目录未完成扫描"
+	}
+	r.Diagnosis = diagnosis.New(code, name+reason+"。", proof, advice, "scan", "重新同步曲库")
 }

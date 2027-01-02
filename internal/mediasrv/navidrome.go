@@ -138,6 +138,16 @@ func (n *Navidrome) row(s subsonic.Song) library.Row {
 		name += "（" + s.Suffix + "）"
 	}
 	f := format(s.Suffix, "")
+	if f == "" {
+		f = format(filepath.Ext(s.Path), "")
+	}
+	if f == "" || f == "ogg" {
+		if mime, _, _ := strings.Cut(strings.ToLower(s.ContentType), ";"); strings.HasPrefix(mime, "audio/") {
+			if name := format(strings.TrimPrefix(strings.TrimPrefix(mime, "audio/"), "x-"), ""); name != "" {
+				f = name
+			}
+		}
+	}
 	if f == "" && strings.Contains(strings.ToLower(s.ContentType), "flac") {
 		f = "flac"
 	}
@@ -176,6 +186,9 @@ func (n *Navidrome) Open(ctx context.Context, guid, rng string) (*http.Response,
 		return nil, err
 	}
 	resp, err := c.Get(ctx, c.Original(guid), rng)
+	if err != nil && ctx.Err() == context.Canceled {
+		return nil, ctx.Err()
+	}
 	if err = n.done(err); err != nil {
 		return nil, err
 	}

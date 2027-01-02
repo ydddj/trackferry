@@ -18,16 +18,19 @@ struct Chunk {
     generation: u64,
     data: AudioResult<Vec<f32>>,
     end_ms: u64,
+    frames_left: Option<u64>,
 }
 
 pub(crate) struct BufferedPcm {
     format: AudioFormatInfo,
+    gain: crate::tags::ReplayGain,
     commands: mpsc::Sender<SeekCommand>,
     chunks: Receiver<Chunk>,
     generation: u64,
     read_generation: Arc<ReadGeneration>,
     pending: Vec<f32>,
     pending_end_ms: u64,
+    frames_after_pending: Option<u64>,
     position_ms: u64,
     seekable: bool,
     ended: bool,
@@ -40,6 +43,8 @@ impl BufferedPcm {
         read_generation: Arc<ReadGeneration>,
     ) -> AudioResult<Self> {
         let format = source.format_info().clone();
+        let gain = source.replay_gain();
+        let frames_after_pending = source.remaining_frames();
         let capacity = (format.sample_rate as usize * 3)
             .div_ceil(FRAMES_PER_CHUNK)
             .max(1);
@@ -51,12 +56,14 @@ impl BufferedPcm {
             .spawn(move || decode(source, command_rx, chunk_tx, &worker_generation))?;
         Ok(Self {
             format,
+            gain,
             commands,
             chunks,
             generation: 0,
             read_generation,
             pending: Vec::new(),
             pending_end_ms: 0,
+            frames_after_pending,
             position_ms: 0,
             seekable,
             ended: false,
@@ -96,6 +103,7 @@ fn decode(
                 generation,
                 data: Err(error),
                 end_ms: source.position_ms(),
+                frames_left: source.remaining_frames(),
             });
             ended = pending.is_some();
         }
@@ -108,6 +116,7 @@ fn decode(
                 generation,
                 data: result,
                 end_ms: source.position_ms(),
+                frames_left: source.remaining_frames(),
             }
         });
         match chunks.try_send(chunk) {
@@ -122,6 +131,15 @@ fn decode(
 }
 
 impl PcmSource for BufferedPcm {
+    fn remaining_frames(&self) -> Option<u64> {
+        let pending = self.pending.len() / self.format.channels.max(1) as usize;
+        self.frames_after_pending
+            .map(|n| n.saturating_add(pending as u64))
+    }
+
+    fn replay_gain(&self) -> crate::tags::ReplayGain {
+        self.gain
+    }
     fn format_info(&self) -> &AudioFormatInfo {
         &self.format
     }
@@ -140,6 +158,7 @@ impl PcmSource for BufferedPcm {
                 Ok(chunk) if chunk.generation == self.generation => {
                     self.pending = chunk.data?;
                     self.pending_end_ms = chunk.end_ms;
+                    self.frames_after_pending = chunk.frames_left;
                     if self.pending.is_empty() {
                         self.ended = true;
                         return Ok(0);
@@ -178,8 +197,12 @@ impl PcmSource for BufferedPcm {
             })
             .map_err(|_| AudioError::Internal("音频解码线程已退出".to_owned()))?;
         self.pending.clear();
+        self.frames_after_pending = None;
+        // Acknowledgement is for the requested generation. Until its first PCM
+        // block arrives (including a failed seek), the previous clock is stale.
         self.ended = false;
-        Ok(self.position_ms)
+        self.position_ms = position_ms;
+        Ok(position_ms)
     }
 
     fn position_ms(&self) -> u64 {
@@ -248,5 +271,53 @@ mod tests {
         assert!(engine.seek_ms_with_generation(5_000).unwrap() > 0);
         assert!(check.elapsed() < Duration::from_millis(250));
         release.send(()).unwrap();
+    }
+
+    #[test]
+    fn failed_range_seek_reports_target_for_the_compatibility_copy() {
+        struct Broken(AudioFormatInfo);
+        impl PcmSource for Broken {
+            fn format_info(&self) -> &AudioFormatInfo {
+                &self.0
+            }
+            fn read_frames(&mut self, out: &mut Vec<f32>, _: usize) -> AudioResult<usize> {
+                out.resize(128, 0.0);
+                Ok(64)
+            }
+            fn seek_ms(&mut self, _: u64) -> AudioResult<u64> {
+                Err(AudioError::OriginalDecode)
+            }
+            fn position_ms(&self) -> u64 {
+                10_020
+            } // 20 ms null output latency
+        }
+        let source = Broken(AudioFormatInfo {
+            sample_rate: 44100,
+            channels: 2,
+            bit_depth: 16,
+            duration_ms: 120_000,
+            codec_name: "APE".into(),
+        });
+        let buffered = BufferedPcm::start(Box::new(source), true, Arc::default()).unwrap();
+        let engine = DesktopAudioEngine::start(true);
+        engine
+            .load_prepared(Box::new(buffered), None, false)
+            .unwrap();
+        for _ in 0..500 {
+            if engine.read_clock().0 == 10_000 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(engine.read_clock().0, 10_000);
+        engine.seek_ms_with_generation(60_000).unwrap();
+        for _ in 0..500 {
+            if engine.original_failed() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(engine.original_failed());
+        assert_eq!(engine.read_clock().0, 60_000);
     }
 }

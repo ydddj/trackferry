@@ -9,6 +9,7 @@ import (
 	"trackferry/internal/intent"
 	"trackferry/internal/library"
 	"trackferry/internal/lists"
+	"trackferry/internal/names"
 	"trackferry/internal/online"
 )
 
@@ -37,7 +38,7 @@ func (r *Router) folder(ctx context.Context, rt *Route, in intent.Intent, song i
 		}
 	} else {
 		found := view.FindFolders(in.Title)
-		if len(found) == 0 {
+		if len(found) == 0 || in.Kind == intent.KindSong && names.Norm(found[0].Name) != names.Norm(in.Title) {
 			rt.Reason = "曲库里没有文件夹“" + in.Title + "”"
 			return
 		}
@@ -60,6 +61,9 @@ func (r *Router) folder(ctx context.Context, rt *Route, in intent.Intent, song i
 	rows := make([]int64, 0, node.Count(recursive))
 	var entries []lists.Entry
 	for t := range view.FolderRows(node.ID, recursive, sortMode) {
+		if r.PushError(t.ID) != nil {
+			continue
+		}
 		rows = append(rows, t.ID)
 		if rules.Remember {
 			entries = append(entries, lists.Entry{Title: t.Title, Artist: t.Artist, Album: t.Album, DurationMS: t.DurationMS, State: lists.StateLibrary, Track: &t})
@@ -87,7 +91,7 @@ func (r *Router) folder(ctx context.Context, rt *Route, in intent.Intent, song i
 	if rt.Ordered { // 按顺序放一次：到尾就停，不绕回第一首
 		tries -= from
 	}
-	for step := range min(tries, 50) { // a folder gone missing should not stall the answer
+	for step := range min(tries, 50) {
 		i := (from + step) % len(rows)
 		if got, ok := r.Track(rows[i]); ok {
 			first, m = i, got
@@ -102,6 +106,7 @@ func (r *Router) folder(ctx context.Context, rt *Route, in intent.Intent, song i
 	if resume != nil && resume.TrackID > 0 && rt.TrackID == resume.TrackID {
 		rt.PositionMS = resume.Position
 	}
+	rt.Folder = true
 	rt.List, rt.order = "文件夹“"+node.Name+"”", rows
 	rt.queue = append(append([]int64{}, rows[first:]...), rows[:first]...)
 	l.State, l.Detail = online.StateHit, fmt.Sprintf("%s，%d 首连着放", rt.List, len(rows))

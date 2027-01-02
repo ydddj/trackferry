@@ -1,7 +1,9 @@
 package com.trackferry.tv
 
+import com.trackferry.audio.noAudioReason
 import android.content.Context
 import android.net.Uri
+import android.widget.Toast
 import android.os.Bundle
 import android.os.SystemClock
 import androidx.media3.common.MediaItem
@@ -25,6 +27,10 @@ import org.json.JSONObject
 import java.util.UUID
 
 internal const val MAX_QUEUE = ListRules.MAX_QUEUE
+internal fun Context.showQueueSize(total: Int, loaded: Int) {
+    if (total > loaded) Toast.makeText(this, "共 %,d 首，本次播放 %,d 首".format(total, loaded), Toast.LENGTH_LONG).show()
+}
+
 private fun String.refKey() = toLongOrNull()?.let { JSONObject().put("id", it) } ?: JSONObject().put("online", this)
 internal val MediaItem.identity: String? get() = mediaRef(mediaId)
 /** 媒体编号「nas/曲目或在线 key/随机串」里的那首歌；按歌名记下的 key 里可能带斜杠，所以从两头切。 */
@@ -98,7 +104,7 @@ private fun PlaybackException?.networkFailure() = this != null && (errorCode == 
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 internal fun PlaybackException?.carNetworkFailure(): Boolean {
-    if (this == null) return false
+    if (this == null || noAudioReason() != null) return false
     val response = generateSequence(cause) { it.cause }.filterIsInstance<HttpDataSource.InvalidResponseCodeException>().firstOrNull()
     return if (response != null) temporaryStatus(response.responseCode) else networkFailure()
 }
@@ -124,7 +130,7 @@ internal class TvRemote(
     private var handled = ""
     private var receipt: JSONObject? = null
     private var pending: Waiting? = null
-    private var awaitingLoadReceipt: Waiting? = null
+    private var confirmedLoad: Waiting? = null
     private var previousWrite = 0L
     private var writtenQueue = ""
     private var loop: Job? = null
@@ -228,7 +234,7 @@ internal class TvRemote(
         link = nas
         if (old?.link?.server?.pin == nas?.link?.server?.pin && old?.link?.token == nas?.link?.token) return
         epoch = UUID.randomUUID().toString(); sequence = 0; sentRevision = ""; writtenQueue = ""; handled = ""; receipt = null; pending = null
-        awaitingLoadReceipt = null
+        confirmedLoad = null
         reconnect?.cancel(); failures = if (CarMode.on.value && CarNet.offline.value) 2 else 0
         if (nas == null) return
         if (player.mediaItemCount == 0) restore(nas)
@@ -240,6 +246,7 @@ internal class TvRemote(
     }
 
     override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+        confirmedLoad = null
         ended = player.playbackState == Player.STATE_ENDED
     }
 
@@ -386,9 +393,12 @@ internal class TvRemote(
             val reconnecting = failures > 0
             failures = 0
             if (CarMode.on.value) CarNet.back()
-            awaitingLoadReceipt?.let { load ->
-                if (!update.optBoolean("result_accepted", true)) pauseLoad(load)
-                awaitingLoadReceipt = null
+            // 确认与撤回分开。换歌后仍重发成功回执，但只认当前条目的加载。
+            confirmedLoad?.let { load ->
+                if (receipt?.optString("id") == load.id && !update.optBoolean("result_accepted", true)) {
+                    pauseLoad(load)
+                    confirmedLoad = null
+                }
             }
             receipt = null
             sentRevision = if (update.optBoolean("need_queue")) "" else atRevision
@@ -449,11 +459,26 @@ internal class TvRemote(
         if (++failures >= 3 && reconnect?.isActive != true) reconnect = scope.launch { rediscover(nas) }
     }
 
+    private var skippedSongs = 0
+    private var skippedError: PlaybackException? = null
     private fun recoverPlayback() {
-        if (player.isPlaying) retries = 0
+        if (player.isPlaying) { retries = 0; skippedSongs = 0; skippedError = null }
         val error = player.playerError ?: return
         if (pending != null || !player.playWhenReady || retries >= 2 || SystemClock.elapsedRealtime() < retryAt) return
-        if (error.networkFailure()) {
+        // Only a per-song refusal may advance the queue. An unconfirmed
+        // handoff must fail without starting a different song.
+        if (error !== skippedError && player.repeatMode != Player.REPEAT_MODE_ONE && player.hasNextMediaItem()) {
+            if (error.noAudioReason() != null) {
+                skippedError = error
+                skippedSongs++
+                if (skippedSongs < minOf(3, player.mediaItemCount)) {
+                    player.seekToNextMediaItem()
+                    player.prepare()
+                }
+                return
+            }
+        }
+        if (error.noAudioReason() == null && error.networkFailure()) {
             retries++
             retryAt = SystemClock.elapsedRealtime() + 2_000L * retries
             player.prepare()
@@ -517,7 +542,7 @@ internal class TvRemote(
     private fun checkPending() {
         val active = pending ?: return
         val phase = player.playbackState
-        if (player.playerError != null) { cancelPending(); reply(active.id,false,"电视没能加载这首歌"); return }
+        if (player.playerError != null) { cancelPending(); reply(active.id,false,player.playerError.noAudioReason() ?: "电视没能加载这首歌"); return }
         if (player.currentMediaItem?.mediaId != active.entry) { reply(active.id,false,"电视已切到另一首歌"); return }
         val timedOut = SystemClock.elapsedRealtime() >= active.until
         val done = when (active.action) {
@@ -533,7 +558,7 @@ internal class TvRemote(
         }
         if (timedOut) { cancelPending(); reply(active.id,false,"电视没有确认播放或定位") }
         else if (done) {
-            if (active.action == "load") awaitingLoadReceipt = active
+            if (active.action == "load") confirmedLoad = active
             reply(active.id,true)
         }
     }
@@ -542,9 +567,19 @@ internal class TvRemote(
         val id = cmd.getString("id")
         val action = cmd.getString("action")
         handled = id
-        cancelPending()
         val source = player.currentMediaItem?.mediaId.orEmpty()
         val expected = cmd.optString("entry")
+        if (action == "pause" && expected.startsWith("load:")) {
+            val load = confirmedLoad
+            if (load != null && expected == "load:${load.id}" && source == load.entry) {
+                confirmedLoad = null
+                player.pause()
+                reply(id, true)
+            } else reply(id, false, "电视播放内容已变化")
+            return
+        }
+        cancelPending()
+        if (action != "volume") confirmedLoad = null
         val requestedRevision = cmd.optString("revision")
         if ((expected.isNotEmpty() && expected != source) || (requestedRevision.isNotEmpty() && requestedRevision != revision)) {
             reply(id,false,"电视播放内容已变化"); return
@@ -556,7 +591,8 @@ internal class TvRemote(
                 "load", "insert" -> {
                     val before = revision
                     val tracks = withContext(Dispatchers.IO) {
-                        val found = nas.resolve(cmd.getJSONArray("items"))
+                        val refs = cmd.getJSONArray("items")
+                        val found = if (cmd.optInt("total") > MAX_QUEUE) nas.resolveWindow(refs) else nas.resolve(refs)
                         if (!nas.pending(id)) return@withContext emptyList()
                         found
                     }
@@ -575,6 +611,7 @@ internal class TvRemote(
                     player.startMode(cmd.optString("mode"))
                     setContinuation(cmd.optBoolean("drift", false), cmd.optString("list"), cmd.optString("playlist_id"), cmd.optLong("session_ms"))
                     player.prepare(); player.play()
+                    context.showQueueSize(cmd.optInt("total"), media.size)
                     NasPlayback.remoteSelection.value = media[start].mediaId
                     pending = Waiting(id,media[start].mediaId,"load",SystemClock.elapsedRealtime()+17_000,pos)
                 }

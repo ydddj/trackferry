@@ -14,7 +14,7 @@ use crate::error::AudioResult;
 pub enum OutputShareMode {
     /// 共享模式（经过系统混音器，日常默认）。
     Shared,
-    /// 独占模式（位完美直通，自动切换 DAC 硬件采样率 44.1k–192k / 24–32bit）。
+    /// 独占模式（自动切换 DAC 硬件采样率 44.1k–192k / 24–32bit）。
     Exclusive,
 }
 
@@ -55,11 +55,21 @@ pub trait AudioBackend: Send {
     /// 写入一块立体声交错 32-bit float PCM 帧，返回实际消费的帧数。
     fn write_interleaved_f32(&mut self, samples: &[f32]) -> AudioResult<usize>;
 
+    /// 已由后端接收，但还在软件里等待凑成设备整包的帧。
+    fn unsubmitted_frames(&self) -> usize {
+        0
+    }
+
     /// 返回当前输出链路端到端硬件延迟（毫秒），用于频谱与播放时钟的出声时刻对齐。
     fn output_latency_ms(&self) -> u64;
 
     /// 当前生效的流配置。
     fn active_config(&self) -> Option<OutputStreamConfig>;
+
+    /// 等待自然曲终的最后一块输出。
+    fn drain(&mut self) -> AudioResult<()> {
+        Ok(())
+    }
 
     /// 暂停或清空硬件缓冲（防爆音）。
     fn flush(&mut self) -> AudioResult<()>;

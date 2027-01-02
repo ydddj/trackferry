@@ -78,7 +78,7 @@ export function useCount(n: number) {
 }
 
 /** The music servers people added: Navidrome and the like, asked as one of the online platforms. */
-export function ServersCard({ onLight }: { onLight: (l: Light) => void }) {
+export function ServersCard() {
   const [data, setData] = useState<MusicServers | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [editing, setEditing] = useState<MusicServer | 'new' | null>(null);
@@ -113,7 +113,6 @@ export function ServersCard({ onLight }: { onLight: (l: Light) => void }) {
   const down = (s: MusicServer) => s.health.enabled && ((s.health.open_until_ms ?? 0) > Date.now() || !!s.health.last_error);
   const on = servers.filter((s) => s.health.enabled).length;
   const light: Light = !servers.length ? 'off' : servers.some(down) ? 'warn' : on ? 'ok' : 'off';
-  useEffect(() => { if (data) onLight(light); }, [data, light, onLight]);
 
   const flip = async (s: MusicServer, next: boolean) => {
     setBusy(s.id);
@@ -138,9 +137,9 @@ export function ServersCard({ onLight }: { onLight: (l: Light) => void }) {
   const full = !!data && servers.length >= data.max;
 
   return (
-    <Setting id="servers" icon={<ServerLogo brand="subsonic" />} title="Subsonic 服务器" light={light}
+    <Setting id="servers" title="Subsonic 服务器" light={light}
       state={servers.length ? (on ? `${on} 台在用` : '都关着') : undefined}
-      says={servers.length ? '算作在线音源一起问，排在所有平台前面' : 'Gonic、Airsonic 这类服务器上的歌，不当曲库也能搜、能点、能放'}
+      says={servers.length ? '找歌时优先使用这些服务器' : '按需搜索 Gonic、Airsonic 等'}
 >
       {!data ? (error ? <p className="field-error">{error}</p> : <span className="spinner" />) : !servers.length ? (
         <div className="srv-empty">
@@ -190,7 +189,7 @@ export function ServersCard({ onLight }: { onLight: (l: Light) => void }) {
                     <li>
                       <span className="srv-opt-text">
                         <b>听过的存到本机</b>
-                        <small>{!s.keep ? '不存，每次都从服务器取' : cacheOff ? '「缓存与空间」里线上歌留一份关着，打开后才会存' : `音箱放过约 20 秒整首存下，${kept?.songs ? `已存 ${kept.songs.toLocaleString('zh-CN')} 首 · ${size(kept.bytes)}` : '还没存过'}`}</small>
+                        <small>{!s.keep ? '不再保存，已存的歌可以继续用' : cacheOff ? '「缓存与空间」里线上歌留一份关着，打开后才会存' : `听满约 20 秒后，整首存到 TrackFerry 服务器。${kept?.songs ? `已存 ${kept.songs.toLocaleString('zh-CN')} 首 · ${size(kept.bytes)}` : '还没存过'}`}</small>
                       </span>
                       <label className="switch"><input type="checkbox" role="switch" checked={s.keep} disabled={busy === s.id} onChange={(e) => audioPrefs(s, { keep: e.target.checked })} aria-label={`${s.name}听过的歌存到本机`} /><span /></label>
                     </li>

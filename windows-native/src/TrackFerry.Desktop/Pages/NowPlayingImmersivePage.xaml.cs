@@ -51,8 +51,6 @@ public sealed partial class NowPlayingImmersivePage : Page
     private int _lastLyricIdx = -1;
     private bool _isSyncingVolume;
     private string _viewMode = "split"; // "split" (封面+歌词) | "pure" (纯词)
-    private bool _showLyricTranslation = true;
-    private double _lyricFontSize = 23;
     private TextBlock? _sungLine;
     private (int End, double Width)[] _sungStops = [];
     private int _sungLength;
@@ -72,6 +70,18 @@ public sealed partial class NowPlayingImmersivePage : Page
     private bool _mvOpen;
     private bool _fullBeforeMv;
 
+    private PlayerArtwork? Artwork { get; set; }
+
+    // 气泡与外观面板仍在封面和唱臂上方，副屏只显示歌词。
+    internal void AttachArtwork(PlayerArtwork artwork, Grid overlays)
+    {
+        Artwork = artwork;
+        _spectrum.SpinDegrees = artwork.Spin;
+        StageRoot.Children.Remove(StageForeground);
+        overlays.Children.Add(StageForeground);
+    }
+    internal StageVisualizer Front { get; } = new() { Width = 380, Height = 380, IsHitTestVisible = false };
+    internal FrameworkElement? CoverAnchor => _mvOpen || _viewMode == "pure" ? null : CoverBackView;
     public event EventHandler? CollapseRequested;
 
     public NowPlayingImmersivePage()
@@ -79,6 +89,7 @@ public sealed partial class NowPlayingImmersivePage : Page
         InitializeComponent();
         _readSpectrum = buffer => _services.AudioEngine.TryCopySpectrum(buffer, out _, out _);
         SizeChanged += (_, _) => SizeStagePanel();
+        CoverViewport.SizeChanged += (_, _) => { if (!_secondary) _services.MainWindow?.QueueArtworkLayout(); };
         AcquireBtn.Visibility = Visibility.Collapsed;
         if (!_services.CanUseHomeControl)
         {
@@ -90,8 +101,8 @@ public sealed partial class NowPlayingImmersivePage : Page
         Landscape.Source = BrandAssets.Load("brand/lakeside.jpg");
         StageWave.Layer = StageLayer.Wave;
         CoverBackView.Layer = StageLayer.CoverBack;
-        CoverFrontView.Layer = StageLayer.CoverFront;
-        foreach (var v in new[] { StageWave, CoverBackView, CoverFrontView })
+        Front.Layer = StageLayer.CoverFront;
+        foreach (var v in new[] { StageWave, CoverBackView, Front })
         {
             v.Source = _spectrum;
             v.Palette = _services.ThemeManager.CurrentPalette;
@@ -99,9 +110,7 @@ public sealed partial class NowPlayingImmersivePage : Page
         ApplyVisualStyles();
         ApplyScrimForBackdrop();
 
-        var artShadow = new ThemeShadow();
-        AlbumArtBorder.Shadow = artShadow;
-        AlbumArtBorder.Translation = new System.Numerics.Vector3(0, 0, 12);
+        Motion.FadeVisibility(StageOptions, LeftStageHost, PureLyricsHeader);
 
         StageProgressBar.ScrubStarted += (_, sec) => _services.PlaybackStore.BeginScrub(sec);
         StageProgressBar.ScrubChanged += (_, sec) => _services.PlaybackStore.UpdateScrub(sec);
@@ -125,6 +134,7 @@ public sealed partial class NowPlayingImmersivePage : Page
             _services.Mv.Changed += OnMvChanged;
             _services.MvTracks.Changed += UpdateMvButton;
             MvLayer.CoverOpened += TintFromCover;
+            if (Artwork != null) Artwork.Image.Opened += OnAlbumArtOpened;
             MvLayer.SetCommentsDrawerOpen(_services.MainWindow?.IsCommentsDrawerOpen == true);
             ApplyScrimForBackdrop();
             SetRenderPaused(_hostPaused);
@@ -155,6 +165,7 @@ public sealed partial class NowPlayingImmersivePage : Page
             _services.Mv.Changed -= OnMvChanged;
             _services.MvTracks.Changed -= UpdateMvButton;
             MvLayer.CoverOpened -= TintFromCover;
+            if (Artwork != null) Artwork.Image.Opened -= OnAlbumArtOpened;
             SetFrameUpdates(false);
             _commentsCts?.Cancel();
             _commentsCts?.Dispose();
@@ -168,6 +179,7 @@ public sealed partial class NowPlayingImmersivePage : Page
         {
             if (!IsLoaded) return;
             SetRenderPaused(_hostPaused);
+            Motion.FadeVisibility(StageOptions, LeftStageHost, PureLyricsHeader);
             UpdateModeTabsVisual();
         });
 
@@ -190,21 +202,22 @@ public sealed partial class NowPlayingImmersivePage : Page
             (byte)Math.Round(first.G + (second.G - first.G) * ratio),
             (byte)Math.Round(first.B + (second.B - first.B) * ratio));
 
-    private void OnAlbumArtOpened(object sender, RoutedEventArgs args)
+    private void OnAlbumArtOpened(Image image)
     {
-        if (!_mvOpen) TintFromCover(AlbumArtImage);
+        if (!_mvOpen) TintFromCover(image);
     }
 
     /// <summary>背景跟着封面的颜色走；看 MV 时用 MV 那首歌的。</summary>
     private async void TintFromCover(Image cover)
     {
         var source = cover.Source;
+        var fromMv = _mvOpen;
         try
         {
             var sample = new RenderTargetBitmap();
             await sample.RenderAsync(cover, 32, 32);
             using var reader = DataReader.FromBuffer(await sample.GetPixelsAsync());
-            if (!IsLoaded || source != cover.Source || _mvOpen == (cover == AlbumArtImage)) return;
+            if (!IsLoaded || source != cover.Source || fromMv != _mvOpen || (!fromMv && cover != Artwork?.Image.Current)) return;
             var pixels = new List<Color>(1024);
             while (reader.UnconsumedBufferLength >= 4)
             {
@@ -243,7 +256,7 @@ public sealed partial class NowPlayingImmersivePage : Page
             StoneHi = Mix(pal.StoneHi, coverAccent, 0.42)
         };
         StageWaterCanvas.Configure(tinted, scene, coverColor, coverAccent);
-        foreach (var view in new[] { StageWave, CoverBackView, CoverFrontView })
+        foreach (var view in new[] { StageWave, CoverBackView, Front })
         {
             view.Palette = tinted;
             view.Redraw();
@@ -302,8 +315,7 @@ public sealed partial class NowPlayingImmersivePage : Page
         if (!_animate)
         {
             ClearAllBubbles();
-            AlbumArtBorder.Rotation = 0;
-            AlbumArtBorder.Scale = System.Numerics.Vector3.One;
+            Artwork?.FollowMusic(_spectrum.SpinDegrees, 0);
         }
         _syncTimer.Start();
         RefreshStagePanel();
@@ -354,6 +366,7 @@ public sealed partial class NowPlayingImmersivePage : Page
             ApplyLyricRowsStyle(Math.Max(0, _lastLyricIdx), doc.Lines.Count);
         }
         UpdateModeTabsVisual();
+        if (IsLoaded && !_secondary) _services.MainWindow?.QueueArtworkLayout();
 
         if (openComments && _services.PlaybackStore.CurrentTrack is { } currentTrack)
         {
@@ -419,6 +432,7 @@ public sealed partial class NowPlayingImmersivePage : Page
         if (open != _mvOpen)
         {
             _mvOpen = open;
+            _services.MainWindow?.QueueArtworkLayout();
             var window = _services.MainWindow;
             CloseStagePanel();
             StageLayout.Visibility = open ? Visibility.Collapsed : Visibility.Visible;
@@ -435,7 +449,7 @@ public sealed partial class NowPlayingImmersivePage : Page
                 DispatcherQueue.TryEnqueue(() =>
                 {
                     if (!IsLoaded || _mvOpen) return;
-                    TintFromCover(AlbumArtImage);
+                    if (Artwork?.Image.Current is { } image) TintFromCover(image);
                     if (ModeMvBtn.Visibility == Visibility.Visible) ModeMvBtn.Focus(FocusState.Programmatic);
                     else ModeSplitBtn.Focus(FocusState.Programmatic);
                 });
@@ -485,7 +499,6 @@ public sealed partial class NowPlayingImmersivePage : Page
             TitleText.Text = PureTitleText.Text = "";
             ArtistLabel.Text = AlbumLabel.Text = PureSubtitleText.Text = "";
             AudioSpecBadge.Text = "";
-            AlbumArtImage.Source = null;
             ReleaseSungLine();
             _lastLyricIdx = -1;
         }
@@ -500,12 +513,7 @@ public sealed partial class NowPlayingImmersivePage : Page
             PureSubtitleText.Text = string.Join("  ·  ", new[] { track.ArtistName, track.AlbumTitle }.Where(text => !string.IsNullOrWhiteSpace(text)));
             PureTitleText.Text = track.Title;
 
-            AlbumArtImage.Source = BrandAssets.CoverFor(track.CoverUri, track.AlbumTitle ?? track.Title);
-            if (!_mvOpen)
-            {
-                _dominant = _accent = null;
-                ApplyScrimForBackdrop();
-            }
+            if (force && Artwork?.Image.Current is { } image) OnAlbumArtOpened(image);
 
             _ = LoadCommentsAsync(track);
             _lastLyricIdx = -1;
@@ -615,7 +623,7 @@ public sealed partial class NowPlayingImmersivePage : Page
     private void StyleLyric(SelectorItem container, int index, int activeIndex, int previous)
     {
         var isPure = _viewMode == "pure";
-        var baseSize = isPure ? _lyricFontSize + 4 : _lyricFontSize;
+        var baseSize = isPure ? _services.StageLyricSize + 4 : _services.StageLyricSize;
         if (container.ContentTemplateRoot is not Border { Child: StackPanel stack } card ||
             stack.Children[0] is not TextBlock main) return;
         var style = _services.LyricsStyle;
@@ -644,7 +652,7 @@ public sealed partial class NowPlayingImmersivePage : Page
         _lyricInk2Brush.Color = palette.Ink2;
         main.Foreground = active && _lastLyricIdx >= 0 ? _lyricInk2Brush : _lyricInkBrush;
         main.CharacterSpacing = style == "stage" ? 26 : isAir ? 8 : 0;
-        translation.Visibility = _showLyricTranslation && !string.IsNullOrWhiteSpace(translation.Text)
+        translation.Visibility = _services.ShowStageTranslation && !string.IsNullOrWhiteSpace(translation.Text)
             ? Visibility.Visible : Visibility.Collapsed;
         translation.FontSize = Math.Max(13, baseSize - 7);
         if (!active || _lastLyricIdx < 0)
@@ -984,36 +992,22 @@ public sealed partial class NowPlayingImmersivePage : Page
     }
 
     private void OnToggleLyricTranslationClick(object sender, RoutedEventArgs e)
-    {
-        _showLyricTranslation = !_showLyricTranslation;
-        if (_services.PlaybackStore.CurrentLyrics is { Lines.Count: > 0 } doc)
-        {
-            ApplyLyricRowsStyle(Math.Max(0, _lastLyricIdx), doc.Lines.Count);
-        }
-    }
+        => _services.ChangeStageLyrics(translation: !_services.ShowStageTranslation);
 
-    private void OnDecreaseLyricFontClick(object sender, RoutedEventArgs e)
-    {
-        _lyricFontSize = Math.Max(18, _lyricFontSize - 2);
-        if (_services.PlaybackStore.CurrentLyrics is { Lines.Count: > 0 } doc)
-        {
-            ApplyLyricRowsStyle(Math.Max(0, _lastLyricIdx), doc.Lines.Count);
-        }
-    }
-
-    private void OnIncreaseLyricFontClick(object sender, RoutedEventArgs e)
-    {
-        _lyricFontSize = Math.Min(32, _lyricFontSize + 2);
-        if (_services.PlaybackStore.CurrentLyrics is { Lines.Count: > 0 } doc)
-        {
-            ApplyLyricRowsStyle(Math.Max(0, _lastLyricIdx), doc.Lines.Count);
-        }
-    }
+    private void OnDecreaseLyricFontClick(object sender, RoutedEventArgs e) => _services.ChangeStageLyrics(-2);
+    private void OnIncreaseLyricFontClick(object sender, RoutedEventArgs e) => _services.ChangeStageLyrics(2);
 
     private void OnOpenEqualizerClick(object sender, RoutedEventArgs e) => _services.MainWindow?.OpenEqualizerPanel();
     private void OnOpenQueueDrawerClick(object sender, RoutedEventArgs e) => _services.MainWindow?.ToggleQueueDrawer();
 
     private readonly List<Action<TrackFerryPalette>> _stagePainters = [];
+
+    private void OnStageControlsSizeChanged(object sender, SizeChangedEventArgs args)
+    {
+        var narrow = args.NewSize.Width < 900;
+        StageVolumeSlider.Width = narrow ? 48 : 84;
+        StageTransport.Spacing = narrow ? 6 : 16;
+    }
 
     private void SizeStagePanel()
     {
@@ -1283,6 +1277,7 @@ public sealed partial class NowPlayingImmersivePage : Page
     public void SetFullScreen(bool active, bool secondary = false)
     {
         StageLayout.Padding = new Thickness(36, active ? 22 : 40, 36, 18);
+        if (!secondary) _services.MainWindow?.QueueArtworkLayout();
         SizeStagePanel();
         ToolTipService.SetToolTip(FullScreenButton, active ? "退出全屏 (Esc)" : "全屏播放");
         MvLayer.SetFullScreen(active);
@@ -1310,43 +1305,29 @@ public sealed partial class NowPlayingImmersivePage : Page
         menu.ShowAt(FullScreenButton);
     }
 
-    /// <summary>按封面显示方式摆封面：封面模式是圆角方形，其余是圆形；唱片模式封面缩成中间的标签。</summary>
+    /// <summary>唱片、光环和唱臂共用封面的实际半径。切换音波或主题时保留当前转角。</summary>
     private void ApplyVisualStyles()
     {
         var cover = _services.StageCoverStyle;
         StageWave.WaveStyle = _services.StageWaveStyle;
         StageWave.Visibility = !_animate || StageWave.WaveStyle == "off" ? Visibility.Collapsed : Visibility.Visible;
+        if (IsLoaded && _animate && CoverBackView.CoverStyle != cover)
+        {
+            Motion.Fade(CoverBackView, 0, 1, 260);
+            Motion.Fade(Front, 0, 1, 260);
+        }
         CoverBackView.CoverStyle = cover;
-        CoverFrontView.CoverStyle = cover;
+        Front.CoverStyle = cover;
 
-        var pal = _services.ThemeManager.CurrentPalette;
-        var size = cover switch { "vinyl" => 206.0, "pulse" => 270.0, "ripple" => 264.0, "print" => 304.0, _ => 320.0 };
-        AlbumArtBorder.Width = size;
-        AlbumArtBorder.Height = size;
-        AlbumArtBorder.Scale = System.Numerics.Vector3.One;
-        AlbumArtBorder.CornerRadius = new CornerRadius(cover is "vinyl" or "pulse" or "ripple" ? size / 2 : cover == "print" ? 5 : cover == "glass" ? 26 : 24);
-        AlbumArtBorder.BorderThickness = new Thickness(cover is "cover" or "print" ? 1 : 0);
-        AlbumArtBorder.BorderBrush = new SolidColorBrush(pal.IsDark
-            ? Color.FromArgb(42, 255, 255, 255)
-            : Color.FromArgb(24, pal.Ink.R, pal.Ink.G, pal.Ink.B));
-        AlbumArtBorder.Background = cover switch
-        {
-            "print" => new SolidColorBrush(pal.IsDark ? Color.FromArgb(255, 236, 231, 222) : Color.FromArgb(255, 253, 250, 244)),
-            _ => (Brush)Application.Current.Resources["TfElevatedBrush"]
-        };
-        AlbumArtBorder.Padding = cover switch
-        {
-            "print" => new Thickness(12, 12, 12, 38),
-            _ => new Thickness(0)
-        };
-        AlbumArtBorder.CenterPoint = new System.Numerics.Vector3((float)size / 2, (float)size / 2, 0);
-        CoverBackView.CoverRadius = size / 2;
-        CoverFrontView.CoverRadius = size / 2;
+        Artwork?.SetPalette(_services.ThemeManager.CurrentPalette);
+        CoverBackView.CoverRadius = Front.CoverRadius = PlayerArtwork.Diameter(cover) / 2;
+        if (cover == "vinyl" && _spectrum.SpinRate == 0 && Artwork != null)
+            _spectrum.SpinDegrees = Artwork.Spin;
         _spectrum.SpinRate = cover == "vinyl" ? 28 : 0;
-        AlbumArtBorder.Rotation = cover == "print" ? -4 : 0;
+        if (IsLoaded && !_secondary) _services.MainWindow?.PositionArtwork();
         StageWave.Redraw();
         CoverBackView.Redraw();
-        CoverFrontView.Redraw();
+        Front.Redraw();
     }
 
     private void TickSpectra(double elapsed)
@@ -1357,12 +1338,9 @@ public sealed partial class NowPlayingImmersivePage : Page
         if (StageWave.Visibility == Visibility.Visible) StageWave.Redraw();
         if (_viewMode == "split")
         {
-            var cover = _services.StageCoverStyle;
-            if (cover == "vinyl") AlbumArtBorder.Rotation = (float)_spectrum.SpinDegrees;
-            var bump = cover is "pulse" or "ripple" ? 1 + _spectrum.Beat * 0.012f : 1f;
-            if (AlbumArtBorder.Scale.X != bump) AlbumArtBorder.Scale = new System.Numerics.Vector3(bump, bump, 1);
+            Artwork?.FollowMusic(_spectrum.SpinDegrees, _spectrum.Beat);
             CoverBackView.Redraw();
-            if (CoverFrontView.Moving) CoverFrontView.Redraw();
+            if (Front.Moving) Front.Redraw();
         }
     }
 
@@ -1498,6 +1476,6 @@ public sealed partial class NowPlayingImmersivePage : Page
             return;
         }
         var res = await _services.ApiClient.AcquireTrackToLibraryAsync(track.Title, track.ArtistName, track.Id);
-        _services.MainWindow?.ShowToast(res.Ok ? $"已提交转存：《{track.Title}》" : $"转存失败：{res.Message}");
+        _services.MainWindow?.ShowToast(res.Message);
     }
 }

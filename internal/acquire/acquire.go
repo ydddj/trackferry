@@ -548,7 +548,7 @@ func (s *Service) dirUsage(dir string) (files int, bytes int64) {
 		if seenEntries > 15000 {
 			return fs.SkipAll
 		}
-		if strings.HasPrefix(d.Name(), ".") || !audioExts[strings.ToLower(filepath.Ext(d.Name()))] {
+		if strings.HasPrefix(d.Name(), ".") || !audioExts[strings.ToLower(filepath.Ext(d.Name()))] && audio.ExtendedFormat(filepath.Ext(d.Name())) == "" {
 			return nil
 		}
 		if fi, ierr := d.Info(); ierr == nil {
@@ -690,7 +690,7 @@ func (s *Service) DirStatusWithContext(ctx context.Context) DirInfo {
 	}
 	switch {
 	case !info.SubsonicReady:
-		info.Error = "还没加或没打开音乐服务器，在「设置 → 找歌」里加一台"
+		info.Error = "还没加或没打开音乐服务器，在「设置 → 找歌 → Subsonic 服务器」里加一台"
 	default:
 		info.Ready = true
 	}
@@ -791,12 +791,7 @@ func (s *Service) RetryFailed(ctx context.Context, taskID string) ([]Task, error
 }
 
 func isLosslessFormat(format string) bool {
-	switch strings.ToLower(strings.TrimSpace(format)) {
-	case "flac", "wav", "alac", "ape", "aiff", "dsf", "dff", "wv":
-		return true
-	default:
-		return false
-	}
+	return audio.Lossless(strings.ToLower(strings.TrimSpace(format)))
 }
 
 // EnqueueForLists 实现 lists.Acquirer 接口，供收藏或远端歌单写入在线歌时自动入队。
@@ -1156,7 +1151,7 @@ func (s *Service) process(parentCtx context.Context, id string) {
 
 	root, _, writable := s.activeDir()
 	if root == "" || !writable {
-		s.failTask(id, "存放位置现在写不进去，到「设置 → 转存」里换一个")
+		s.failTask(id, "存放位置现在写不进去，到「设置 → 找歌 → 转存」里换一个")
 		return
 	}
 	destPath, relPath, hasAlbumDir := s.buildDestPath(root, cfg, artist, album, title, sg.Track, ext)
@@ -1569,7 +1564,7 @@ func scoreCandidate(sg subsonic.Song, wantTitle, wantArtist string, preferLossle
 	ext := strings.ToLower(strings.TrimPrefix(sg.Suffix, "."))
 	if preferLossless {
 		switch {
-		case ext == "flac" || ext == "wav":
+		case isLosslessFormat(ext):
 			score += 1000
 		case (ext == "m4a" || ext == "mp4") && sg.BitRate > 400:
 			score += 950

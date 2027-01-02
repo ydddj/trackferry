@@ -1,5 +1,6 @@
 package com.trackferry.nativeapp.ui
 
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -74,6 +75,7 @@ internal fun MyAccountCard(
     me: ClientMeInfo,
     state: MyAccountState,
     actionScope: CoroutineScope = rememberCoroutineScope(),
+    showDevices: Boolean = false,
 ) {
     val palette = LocalPalette.current
     val known = me.role != "unknown"
@@ -162,7 +164,7 @@ internal fun MyAccountCard(
                 if (state.editing) {
                     SubPasswordField(label = "当前密码", value = state.current, onValueChange = { state.current = it })
                     SubPasswordField(label = "新密码（至少 8 位）", value = state.next, onValueChange = { state.next = it })
-                    Row(horizontalArrangement = Arrangement.spacedBy(DesignTokens.Layout.spaceLgDp)) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(DesignTokens.Layout.spaceLgDp)) {
                         SubActionPill(if (state.busy) "正在保存…" else "保存新密码", accent = true, enabled = !state.busy) { changePassword() }
                         SubActionPill("取消", enabled = !state.busy) {
                             state.closeForm()
@@ -173,7 +175,7 @@ internal fun MyAccountCard(
                 val devices = state.devices
                 if (devices != null || state.devicesError.isNotEmpty()) {
                     SettingThinDivider()
-                    Text("我的设备", color = palette.ink, fontSize = DesignTokens.TypeSize.body, fontWeight = FontWeight.Medium)
+                    Text("登录设备", modifier = Modifier.settingLanding(showDevices), color = palette.ink, fontSize = DesignTokens.TypeSize.body, fontWeight = FontWeight.Medium)
                     Text("点击踢下线会立即作废该设备的登录状态", color = palette.ink3, fontSize = DesignTokens.TypeSize.micro)
                     if (state.devicesError.isNotEmpty()) Text(state.devicesError, color = palette.bad, fontSize = DesignTokens.TypeSize.caption)
                     else if (devices.isNullOrEmpty()) Text("暂无在线设备", color = palette.ink3, fontSize = DesignTokens.TypeSize.caption)

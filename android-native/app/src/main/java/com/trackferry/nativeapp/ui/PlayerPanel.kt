@@ -1,5 +1,6 @@
 package com.trackferry.nativeapp.ui
 
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -51,6 +52,7 @@ import com.trackferry.nativeapp.design.LocalPalette
 import com.trackferry.nativeapp.design.SvgPathIcon
 import com.trackferry.nativeapp.design.spec
 import com.trackferry.nativeapp.model.Playlist
+import com.trackferry.nativeapp.model.OutputKind
 import com.trackferry.nativeapp.model.QualityTier
 import com.trackferry.nativeapp.model.Track
 import com.trackferry.nativeapp.network.AdminApiHelper
@@ -272,7 +274,9 @@ internal fun SleepTarget.description(): String = if (afterSong) "$name · 播完
 internal fun PlayerPanel(app: TrackFerryApp, route: SheetRoute, push: (SheetRoute) -> Unit, pop: () -> Unit) {
     val listening = app.playbackController.listening
     val playback by rememberPagePlayback(app.playbackStore.state.collectAsState())
-    val sleep by listening.sleepPlan.collectAsState()
+    val output = playback.outputTargetId
+    val sleep = listening.sleepPlan.collectAsState().value?.takeIf { it.id == output }
+    val speaker = LocalSpeakerSleep.current?.takeIf { it.id == output }
     val until = sleep?.deadline ?: 0L
     if (route == SheetRoute.Downloads) {
         OfflinePanel(app, pop)
@@ -282,47 +286,59 @@ internal fun PlayerPanel(app: TrackFerryApp, route: SheetRoute, push: (SheetRout
         verticalArrangement = Arrangement.spacedBy(DesignTokens.Layout.spaceMdDp)) {
         when (route) {
             SheetRoute.Sleep -> {
+                val targets by app.repository.outputTargets.collectAsState()
+                val target = targets.firstOrNull { it.id == output }
+                val scope = rememberCoroutineScope()
                 fun setTimer(minutes: Int) {
-                    if (!listening.sleep(minutes)) return
+                    if (app.playbackStore.state.value.outputTargetId != output) return
+                    if (minutes == 0) {
+                        if (sleep == null || listening.sleepPlan.value !== sleep) return
+                        listening.clearPhoneTimer()
+                    } else if (!listening.sleep(minutes, output, legacySpeaker = speaker?.reading?.legacy == true)) return
                     val plan = listening.sleepPlan.value
                     app.playbackStore.showSuccess(plan?.description() ?: "已取消定时")
                     pop()
                 }
+                if (speaker != null && target != null) {
+                    val shown = speaker.reading
+                    SpeakerSleepOptions(target.name, shown, sleep, playback.currentTrack != null,
+                        refresh = { scope.launch { speaker.read(reopen = true) } },
+                        write = { speaker.write(shown, it) },
+                        onPhone = { if (it == 0 || speaker.canUse(shown)) setTimer(it) })
+                    return@Column
+                }
+                if (output != "local" && (target == null || target.kind == OutputKind.XiaoAi || app.playbackController.isSandboxMode())) {
+                    QueueNote(when {
+                        app.playbackController.isSandboxMode() -> "演示模式只能给本机设置定时"
+                        target?.kind == OutputKind.XiaoAi -> "${target.name} · 请确认已接管、放行并允许家庭控制"
+                        else -> "设备不可用，请重新选择"
+                    }, failed = true)
+                    sleep?.let { ListenOption("取消手机定时", it.description(), tag = "player.sleep.phone.cancel") { setTimer(0) } }
+                    return@Column
+                }
                 var now by remember { mutableStateOf(System.currentTimeMillis()) }
                 LaunchedEffect(until) { while (until > now) { delay(1_000); now = System.currentTimeMillis() } }
-                val target = app.playbackController.sleepOutput()?.name ?: "本机"
+                val name = target?.name ?: "本机"
                 sleep?.let { plan ->
                     val remaining = if (plan.afterSong) "播完这首暂停" else "还剩 ${((until - now + 59_999) / 60_000).coerceAtLeast(1)} 分钟"
                     ListenOption("取消定时", "${plan.name} · $remaining", tag = "player.sleep.cancel") { setTimer(0) }
                 }
-                ListenOption("播完这首暂停", target, enabled = playback.currentTrack != null, tag = "player.sleep.song") {
+                ListenOption("播完这首暂停", name, enabled = playback.currentTrack != null, tag = "player.sleep.song") {
                     setTimer(-1)
                 }
                 if (playback.outputTargetId != "local") QueueNote("手机需保持连接。设备按回报的进度暂停，已换歌或无法确认时会取消本首定时。")
                 listOf(15, 30, 45, 60).forEach { minutes ->
-                    ListenOption("$minutes 分钟后暂停", target, tag = "player.sleep.$minutes") { setTimer(minutes) }
+                    ListenOption("$minutes 分钟后暂停", name, tag = "player.sleep.$minutes") { setTimer(minutes) }
                 }
             }
-            SheetRoute.PlayerSettings -> {
+            SheetRoute.PlayerSettings, SheetRoute.Preload -> {
                 val me by app.currentMe.collectAsState()
                 if (me.canChangeMode) ModeRow(listening = me.isLocalPlayer) { push(SheetRoute.Experience) }
-                ListenOption("睡眠定时", sleep?.description().orEmpty(), forward = true) { push(SheetRoute.Sleep) }
-                var showPreload by remember { mutableStateOf(false) }
+                var showPreload by remember(route) { mutableStateOf(route == SheetRoute.Preload) }
                 PreloadSettingsCard(app, showPreload) { showPreload = !showPreload }
-                var size by remember { mutableStateOf(app.preferences.loadLyricFontSize()) }
-                val sizes = remember { mapOf("小" to "Small", "中" to "Medium", "大" to "Large") }
-                Column(Modifier.fillMaxWidth().padding(horizontal = DesignTokens.Layout.space2xlDp),
-                    verticalArrangement = Arrangement.spacedBy(DesignTokens.Layout.spaceMdDp)) {
-                    Text("歌词大小", color = LocalPalette.current.ink, fontSize = DesignTokens.TypeSize.body)
-                    val selected = sizes.entries.firstOrNull { it.value == size }?.key ?: "中"
-                    SegmentedRow(sizes.keys.toList(), selected, minTouchHeight = DesignTokens.Layout.chipHeightDp) {
-                        size = sizes.getValue(it)
-                        app.preferences.saveLyricFontSize(size)
-                    }
-                }
-                PlayerLightSetting(app)
-                ListenSwitch("热评气泡", playback.showCommentBubbles) { app.playbackStore.toggleCommentBubbles() }
-                ListenSwitch("显示译文", playback.showTranslation) { app.playbackStore.toggleTranslation() }
+                ListenOption("睡眠定时", sleep?.description().orEmpty(), tag = "player.sleep.open", forward = true) { push(SheetRoute.Sleep) }
+                if (speaker != null && sleep == null) SpeakerSleepSummary(app.playbackController.sleepOutput()?.name.orEmpty(), speaker.reading)
+                LyricDisplayOptions(app)
             }
             SheetRoute.Sound -> {
                 QualityTier.entries.forEach { tier ->
@@ -331,21 +347,21 @@ internal fun PlayerPanel(app: TrackFerryApp, route: SheetRoute, push: (SheetRout
                 }
                 ListenOption("均衡器", forward = true) { push(SheetRoute.Eq) }
             }
-            SheetRoute.Account -> ListeningAccount(app)
+            SheetRoute.Account, SheetRoute.Sessions -> ListeningAccount(app, route == SheetRoute.Sessions)
             else -> Unit
         }
     }
 }
 
 @Composable
-private fun ListeningAccount(app: TrackFerryApp) {
+private fun ListeningAccount(app: TrackFerryApp, sessions: Boolean) {
     val me by app.currentMe.collectAsState()
     val scope = rememberCoroutineScope()
     val palette = LocalPalette.current
     var devices by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
     var name by remember { mutableStateOf("") }
     var draft by remember { mutableStateOf<String?>(null) }
-    var showDevices by remember { mutableStateOf(false) }
+    var showDevices by remember(sessions) { mutableStateOf(sessions) }
     var removing by remember { mutableStateOf<JSONObject?>(null) }
     var current by remember { mutableStateOf("") }
     var next by remember { mutableStateOf("") }
@@ -375,7 +391,7 @@ private fun ListeningAccount(app: TrackFerryApp) {
     if (draft == null) ListenOption("设备名称", name, enabled = !busy) { draft = name; message = "" }
     else {
         SubAddressField("设备名称", draft.orEmpty()) { draft = it.take(20) }
-        Row(horizontalArrangement = Arrangement.spacedBy(DesignTokens.Layout.spaceMdDp)) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(DesignTokens.Layout.spaceMdDp)) {
             SubActionPill("取消", enabled = !busy) { draft = null }
             SubActionPill("保存", enabled = !busy && !draft.isNullOrBlank() && draft?.trim() != name) {
                 runAction {
@@ -391,7 +407,7 @@ private fun ListeningAccount(app: TrackFerryApp) {
     else {
         SubPasswordField("当前密码", current) { current = it }
         SubPasswordField("新密码（至少 8 位）", next) { next = it }
-        Row(horizontalArrangement = Arrangement.spacedBy(DesignTokens.Layout.spaceMdDp)) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(DesignTokens.Layout.spaceMdDp)) {
             SubActionPill("取消", enabled = !busy) { editing = false; next = ""; current = "" }
             SubActionPill("保存新密码", enabled = !busy && next.length >= 8 && current.isNotBlank()) {
                 runAction {
@@ -421,4 +437,23 @@ private fun ListeningAccount(app: TrackFerryApp) {
     }
     SettingThinDivider()
     SubActionPill("退出登录", enabled = !busy, modifier = Modifier.fillMaxWidth()) { app.signOut() }
+}
+
+@Composable
+internal fun LyricDisplayOptions(app: TrackFerryApp) {
+    val playback by rememberPagePlayback(app.playbackStore.state.collectAsState())
+    var size by remember(LocalTabActive.current) { mutableStateOf(app.preferences.loadLyricFontSize()) }
+    val sizes = remember { mapOf("小" to "Small", "中" to "Medium", "大" to "Large") }
+    Column(Modifier.fillMaxWidth().padding(horizontal = DesignTokens.Layout.space2xlDp),
+        verticalArrangement = Arrangement.spacedBy(DesignTokens.Layout.spaceMdDp)) {
+        Text("歌词大小", color = LocalPalette.current.ink, fontSize = DesignTokens.TypeSize.body)
+        val selected = sizes.entries.firstOrNull { it.value == size }?.key ?: "中"
+        SegmentedRow(sizes.keys.toList(), selected, minTouchHeight = DesignTokens.Layout.chipHeightDp) {
+            size = sizes.getValue(it)
+            app.preferences.saveLyricFontSize(size)
+        }
+    }
+    ListenSwitch("显示译文", playback.showTranslation) { app.playbackStore.toggleTranslation() }
+    ListenSwitch("热评气泡", playback.showCommentBubbles) { app.playbackStore.toggleCommentBubbles() }
+    PlayerLightSetting(app)
 }

@@ -376,29 +376,37 @@ class AudioCacheManager(
         } else {
             indexStore.get(trackId, quality)
         } ?: return null
-        return complete(entry)?.let { File(it.filePath) }
+        return complete(entry)?.also(::markPlayed)?.let { File(it.filePath) }
     }
 
-    /** 只在开始播放时选一次。离线缺少这档时，按原文件到省流的顺序找同一首的完整下载。 */
     internal suspend fun playbackEntry(
+        trackId: String, quality: String, offline: Boolean, offlineWma: () -> OfflineWma? = { null },
+    ): AudioCacheEntry? = findPlaybackEntry(trackId, quality, offline, offlineWma)?.also(::markPlayed)
+
+    /** 正式打开和预选用同一套音质及版本规则。仅选择候选文件不会更新最近播放时间。 */
+    internal suspend fun findPlaybackEntry(
         trackId: String, quality: String, offline: Boolean, offlineWma: () -> OfflineWma? = { null },
     ): AudioCacheEntry? {
         complete(indexStore.get(trackId, quality))?.let { return it }
         if (!offline) return null
         // 旧版按数字码率保存转码下载。只能在离线起播时选用，不补写兼容键或改动原件。
-        val legacy = if (quality == LibraryAudio.WMA_MP3_CACHE) {
+        val previousWma = if (quality == "original") offlineWma() else null
+        if (previousWma != null) {
+            complete(indexStore.get(trackId, LibraryAudio.WMA_MP3_CACHE))?.takeIf { it.isPinned }?.let { return it }
+        }
+        val legacy = previousWma ?: if (quality == LibraryAudio.WMA_MP3_CACHE) {
             offlineWma()?.takeIf { it.key.trackId == trackId && it.key.audio.wmaMp3 } ?: return null
         } else null
-        for (tier in QualityTier.entries) {
-            if (tier.key == quality || legacy != null && tier == QualityTier.Original) continue
-            val entry = indexStore.get(trackId, tier.key) ?: continue
+        for (key in downloadQualities) {
+            if (key == quality || legacy != null && key.toIntOrNull() == null) continue
+            val entry = indexStore.get(trackId, key) ?: continue
             if (!entry.isPinned) continue
             if (legacy != null) {
                 val file = entry.intactFile() ?: continue
-                if (file != finalFileFor(trackId, tier.key).absoluteFile || !file.isCompleteMp3(legacy)) continue
+                if (file != finalFileFor(trackId, key).absoluteFile || !file.isCompleteMp3(legacy)) continue
                 // 读文件期间可能换了账号、线路、曲库版本，或用户已移除下载。
                 if (offlineWma() != legacy) return null
-                if (indexStore.get(trackId, tier.key) != entry) continue
+                if (indexStore.get(trackId, key) != entry) continue
             }
             if (complete(entry) != null) return entry
         }
@@ -454,7 +462,7 @@ class AudioCacheManager(
 
     /** 查内嵌封面时只读完整文件，不把预加载算成播放或改动淘汰顺序。 */
     internal fun artworkFiles(trackId: String): Sequence<File> =
-        (QualityTier.entries.asSequence().map { it.key } + LibraryAudio.WMA_MP3_CACHE)
+        (downloadQualities.asSequence() + LibraryAudio.WMA_MP3_CACHE)
             .mapNotNull { indexStore.get(trackId, it)?.intactFile() }
 
     private fun AudioCacheEntry.intactFile(): File? = File(filePath).takeIf {
@@ -468,8 +476,11 @@ class AudioCacheManager(
             refreshStats()
             return null
         }
-        indexStore.touch(entry.trackId, entry.quality, clockMs())
         return entry
+    }
+
+    internal fun markPlayed(entry: AudioCacheEntry) {
+        indexStore.touch(entry.trackId, entry.quality, clockMs())
     }
 
     /**
@@ -541,9 +552,7 @@ class AudioCacheManager(
         stillCurrent: () -> Boolean = { true },
     ): Result<File> = withContext(Dispatchers.IO) {
         val job = coroutineContext.job
-        val normalizedQuality = if (extractQualityFromUri(url) == LibraryAudio.WMA_MP3_CACHE) {
-            LibraryAudio.WMA_MP3_CACHE
-        } else quality.ifBlank { "original" }
+        val normalizedQuality = LibraryAudio.playbackVariant(url.substringAfter('?', "").split('&')) ?: quality.ifBlank { "original" }
         synchronized(lock) {
             if (!stillCurrent()) return@withContext Result.failure(IllegalStateException("服务端已切换"))
             if (trackId in downloads) return@withContext Result.failure(IllegalStateException("正在下载"))
@@ -624,8 +633,8 @@ class AudioCacheManager(
                 return@runCatching existing
             }
 
-            if (wifiOnlyLossless && normalizedQuality.equals("original", ignoreCase = true) && !isUnmeteredNetwork()) {
-                throw IllegalStateException("已开启「仅 Wi-Fi 下载无损」，当前为计费网络，已暂停无损下载")
+            if (wifiOnlyLossless && LibraryAudio.tier(normalizedQuality).equals("original", ignoreCase = true) && !isUnmeteredNetwork()) {
+                throw IllegalStateException("原文件只在非计费网络下载，当前已暂停")
             }
 
             if (!cacheDir.exists()) cacheDir.mkdirs()
@@ -705,7 +714,8 @@ class AudioCacheManager(
 
                     val isPartial = resp.code == 206 && existingOffset > 0L
                     val body = resp.body ?: throw IOException("服务端返回空音频流")
-                    if (!body.contentType().acceptsPlaybackCopy(normalizedQuality == LibraryAudio.WMA_MP3_CACHE)) {
+                    if (!body.contentType().acceptsPlaybackCopy(normalizedQuality == LibraryAudio.WMA_MP3_CACHE,
+                            normalizedQuality == "original" && resp.request.url.queryParameter("wma") == "original")) {
                         throw IOException("服务端没有返回可播放的音频格式")
                     }
                     val contentLength = body.contentLength()
@@ -960,11 +970,13 @@ class AudioCacheManager(
             return null
         }
 
+        private val downloadQualities = QualityTier.entries.map { it.key } + LibraryAudio.originalKeys
+
         fun extractQualityFromUri(uriString: String): String? {
             val query = uriString.substringAfter('?', "")
             if (query.isBlank()) return null
             val parts = query.split('&')
-            if ("wma=mp3" in parts) return LibraryAudio.WMA_MP3_CACHE
+            LibraryAudio.playbackVariant(parts)?.let { return it }
             if ("wma=original" in parts) return "original"
             return parts
                 .mapNotNull { part ->

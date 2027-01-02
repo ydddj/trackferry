@@ -172,6 +172,7 @@ func (s *Server) stereoDelete(w http.ResponseWriter, r *http.Request) {
 // stereoTest 使用精确指定的推流接口向候选主推音箱推送立体声测试音（左→右→双声道）或曲库歌曲，
 // 不自动切换路线，也不覆盖单机学习记录，让用户亲耳确认哪条路径能稳定触发双边立体声。
 func (s *Server) stereoTest(w http.ResponseWriter, r *http.Request) {
+	r = r.WithContext(takeover.PlaybackRequest(r.Context()))
 	if s.Engine == nil || s.Stream == nil {
 		writeError(w, http.StatusServiceUnavailable, "unavailable", "这个版本没有接管功能")
 		return
@@ -208,7 +209,7 @@ func (s *Server) stereoTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.Stream.Ready(); err != nil {
-		writeError(w, http.StatusConflict, "no_public_url", "请先在「设置 → 取歌地址」确认局域网地址")
+		writeError(w, http.StatusConflict, "no_public_url", "请先在「设置 → 小爱音箱 → 音箱取歌地址」确认局域网地址")
 		return
 	}
 	d, err := s.Store.Device(r.Context(), req.DeviceID)
@@ -251,7 +252,7 @@ func (s *Server) stereoTest(w http.ResponseWriter, r *http.Request) {
 		Said:     "立体声测试 · " + xiaomi.PlayAPIMethod(req.PlayAPI),
 	})
 	takeover.Follow(h, tr)
-	track := takeover.Track{
+	track := takeover.Track{Original: t,
 		URL:        h.URL,
 		Label:      h.Label,
 		Fetched:    h.Fetched(),
@@ -275,6 +276,7 @@ func (s *Server) stereoTest(w http.ResponseWriter, r *http.Request) {
 		ForcePlayAPI: req.PlayAPI,
 	})
 	if err != nil {
+		tr.Done("没能开始立体声测试")
 		writeError(w, http.StatusInternalServerError, "internal", err.Error())
 		return
 	}

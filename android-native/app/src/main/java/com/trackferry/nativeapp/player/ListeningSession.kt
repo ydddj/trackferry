@@ -3,6 +3,7 @@ package com.trackferry.nativeapp.player
 import com.trackferry.nativeapp.network.libraryJson
 import com.trackferry.nativeapp.network.rows
 import com.trackferry.nativeapp.model.ClientMeInfo
+import com.trackferry.nativeapp.model.OutputKind
 import com.trackferry.nativeapp.model.PlayMode
 import com.trackferry.nativeapp.model.PlaybackSnapshot
 import com.trackferry.nativeapp.model.QualityTier
@@ -275,6 +276,7 @@ internal class ListeningSession(private val root: File, private val controller: 
     private var observer: Job? = null
     private var warned = false
     private var lastSave = 0L
+    private var inTransition = false
     private var lastPlayed = -1L
     val active get() = archive != null && localOnly
     val partition get() = owner
@@ -302,7 +304,7 @@ internal class ListeningSession(private val root: File, private val controller: 
     suspend fun bind(me: ClientMeInfo, base: String, valid: () -> Boolean) {
         val key = if (me.serverId.isNotBlank() && me.userId > 0L) "${me.serverId}:${me.userId}" else ""
         if (owner == key && archive != null) {
-            if (localOnly != me.isLocalPlayer) sleep(0)
+            if (localOnly != me.isLocalPlayer) clearPhoneTimer()
             localOnly = me.isLocalPlayer
             return
         }
@@ -350,7 +352,15 @@ internal class ListeningSession(private val root: File, private val controller: 
         }
     }
 
+    /** 同一次自动换曲内，队列、时钟和起播历史全部就绪后只投递一份快照。 */
+    fun saveTransition(change: () -> Unit) {
+        inTransition = true
+        try { change() } finally { inTransition = false }
+        save()
+    }
+
     fun save(periodic: Boolean = false, afterSave: ((ListeningArchive) -> Unit)? = null) {
+        if (inTransition && afterSave == null) return
         val file = archive ?: return
         val state = store.state.value
         if (state.outputTargetId != "local" || state.isScrubbing) return
@@ -418,7 +428,7 @@ internal class ListeningSession(private val root: File, private val controller: 
     fun detach() {
         save()
         observer?.cancel()
-        sleep(0)
+        clearPhoneTimer()
         owner = ""
         localOnly = false
         archive = null
@@ -441,20 +451,18 @@ internal class ListeningSession(private val root: File, private val controller: 
         save()
     }
 
-    private fun cancelSleep() {
+    /** 内部清理只撤掉这部手机的任务。服务端分钟定时只能在面板上按已读版本取消。 */
+    fun clearPhoneTimer() {
         timer?.cancel()
         timer = null
         _until.value = 0L
         _sleepPlan.value = null
     }
 
-    fun sleep(minutes: Int): Boolean {
-        if (minutes == 0) {
-            cancelSleep()
-            return true
-        }
+    fun sleep(minutes: Int, output: String = store.state.value.outputTargetId, legacySpeaker: Boolean = false): Boolean {
         if (minutes !in listOf(-1, 15, 30, 45, 60)) return false
         val state = store.state.value
+        if (state.outputTargetId != output) return false
         // 虚构曲库没有账号存档，只在内存里为本机计时。真实账号离线后仍沿用原来的绑定。
         if (controller.isSandboxMode()) {
             if (state.outputTargetId != "local") {
@@ -466,6 +474,10 @@ internal class ListeningSession(private val root: File, private val controller: 
             return false
         }
         val remote = controller.sleepOutput()
+        if (remote?.kind == OutputKind.XiaoAi && (!remote.speakerTimerAllowed || minutes > 0 && !legacySpeaker)) {
+            store.setErrorMessage("请先确认音箱的服务端定时")
+            return false
+        }
         if (state.outputTargetId != "local" && (remote == null || localOnly)) {
             store.setErrorMessage("设备不可用，请重新选择")
             return false
@@ -474,11 +486,13 @@ internal class ListeningSession(private val root: File, private val controller: 
             store.setErrorMessage("请先选择要播放的歌曲")
             return false
         }
-        cancelSleep()
+        clearPhoneTimer()
         val end = if (minutes > 0) System.currentTimeMillis() + minutes * 60_000L else 0L
         val plan = SleepTarget(state.outputTargetId, remote?.name ?: "本机", end, controller.occurrence, state.currentTrack?.id)
         _sleepPlan.value = plan
         if (remote == null) {
+            // 曲终定时没有时间戳，不能只等 until 的变化再撤掉待播项。
+            if (plan.afterSong) controller.nextAudio?.withdraw()
             // 预取和 MV 只关心本机定时。
             _until.value = end
             if (!plan.afterSong) timer = scope.launch {
@@ -500,18 +514,18 @@ internal class ListeningSession(private val root: File, private val controller: 
 
     fun songChanged(replaced: Boolean = false) {
         val plan = _sleepPlan.value ?: return
-        if (plan.local && (plan.afterSong || replaced)) sleep(0)
+        if (plan.local && (plan.afterSong || replaced)) clearPhoneTimer()
     }
 
     fun takeEnd(): Boolean {
         val plan = _sleepPlan.value ?: return false
         if (!plan.matchesEnd(store.state.value.outputTargetId, controller.occurrence)) return false
-        sleep(0)
+        clearPhoneTimer()
         return true
     }
 
-    fun checkDeadline(): Boolean {
-        if (_until.value <= 0L || System.currentTimeMillis() < _until.value) return false
+    fun checkDeadline(nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (_until.value <= 0L || nowMs < _until.value) return false
         _until.value = 0L
         _sleepPlan.value = null
         if (store.state.value.outputTargetId != "local") return false

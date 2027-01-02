@@ -1,5 +1,6 @@
 package com.trackferry.nativeapp.ui
 
+import com.trackferry.audio.LocalFormats
 import android.view.View
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.spring
@@ -67,13 +68,15 @@ internal fun Track.isWmaSource(tech: SongTech?) =
 /** 播放页和详情共用当前出声版本。切歌后不能把上一首的音箱转码标记带过来。 */
 internal fun Track.playbackQuality(
     tech: SongTech?, output: OutputKind, remote: LiveFlow?, simulation: SandboxSimulationState, compact: Boolean,
+    localCopy: Boolean = false,
 ): String {
     if (simulation.weakNetworkDowngrade) return "AAC 192k"
     val mp3 = output == OutputKind.XiaoAi && remote?.convertedMp3 == true &&
         (remote.trackId > 0 && remote.trackId.toString() == id ||
             remote.onlineKey.isNotBlank() && remote.onlineKey.removePrefix("online:") == id.removePrefix("online:"))
     val text = when {
-        isWmaSource(tech) && (output == OutputKind.Local || mp3) -> "转码 MP3 320k · 原 WMA"
+        localCopy && output == OutputKind.Local -> "转码 MP3 320k · 原 ${tech?.format?.uppercase()?.ifBlank { null } ?: qualityLabel}"
+        isWmaSource(tech) && (output == OutputKind.Local && !LocalFormats.available || mp3) -> "转码 MP3 320k · 原 WMA"
         tech != null && tech.label.isNotBlank() -> {
             val label = if (compact) tech.shortLabel() else tech.label
             when {
@@ -250,7 +253,7 @@ internal fun Modifier.detailEdges(scroll: ScrollState): Modifier = graphicsLayer
 
 @Composable
 internal fun PlayerDetails(
-    app: TrackFerryApp?, track: Track, tech: SongTech?, qualityText: String, output: String, talk: TalkUiState,
+    app: TrackFerryApp?, track: Track, tech: SongTech?, qualityText: String, output: String, outputId: String, talk: TalkUiState,
     bubbles: Boolean, immersive: Boolean, toggleImmersive: () -> Unit,
     showLyrics: () -> Unit, showCover: () -> Unit, quality: () -> Unit, search: (String) -> Unit,
     openComments: (String?) -> Unit, retry: () -> Unit, toggleBubbles: () -> Unit,
@@ -258,6 +261,8 @@ internal fun PlayerDetails(
     val palette = LocalPalette.current
     val actions = LocalTrackFerryActions.current
     val sleep = app?.playbackController?.listening?.sleepPlan?.collectAsState()?.value
+        ?.takeIf { it.id == outputId }
+    val speaker = LocalSpeakerSleep.current
     val layout = DesignTokens.Layout
     androidx.compose.runtime.key(track.id) {
         val scroll = rememberScrollState()
@@ -269,11 +274,14 @@ internal fun PlayerDetails(
                 QueueTool("歌词", onClick = showLyrics)
                 QueueTool("封面", onClick = showCover)
                 QueueTool(if (immersive) "退出沉浸" else "沉浸播放", immersive, onClick = toggleImmersive)
-                if (actions != null) QueueTool("睡眠定时", sleep != null) { actions.openPlayerPanel(SheetRoute.Sleep) }
+                if (actions != null) QueueTool("睡眠定时", sleep != null || speaker?.reading?.timer?.running == true) {
+                    actions.openPlayerPanel(SheetRoute.Sleep)
+                }
             }
             val source = tech?.originName?.takeIf { it.isNotBlank() } ?: track.sourcePlatform
             QueueNote(listOf(output, source, formatTrackDurationText(track.durationMs)).filter { it.isNotBlank() }.joinToString(" · "))
             sleep?.let { QueueNote(it.description()) }
+            if (speaker != null && sleep == null) SpeakerSleepSummary(output, speaker.reading)
             Column(Modifier.fillMaxWidth().glass(palette, GlassLayer.Inset, RoundedCornerShape(layout.chipRadiusDp))) {
                 if (track.artist.isNotBlank()) ListenOption("歌手", track.artist, forward = true) { search(track.artist) }
                 if (track.album.isNotBlank()) ListenOption("专辑", track.album, forward = true) { search(track.album) }
@@ -283,7 +291,7 @@ internal fun PlayerDetails(
             when (talk.status) {
                 TalkLoadStatus.Loading -> QueueNote("热评加载中")
                 TalkLoadStatus.Failed -> ListenOption("热评没取到，点一下再试", forward = true, action = retry)
-                TalkLoadStatus.Empty -> QueueNote(if (talk.off) "热评已在设置中关闭" else "这首歌暂无热评")
+                TalkLoadStatus.Empty -> QueueNote(if (talk.off) "热评已在「设置 → 找歌 → 歌曲热评」关闭" else "这首歌暂无热评")
                 TalkLoadStatus.Ready -> {
                     ListenOption("查看全部热评", tag = "player.comments", forward = true) { openComments(null) }
                     ListenSwitch("热评气泡", bubbles) { toggleBubbles() }

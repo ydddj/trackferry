@@ -44,6 +44,10 @@ import androidx.compose.ui.test.swipeRight
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.trackferry.nativeapp.data.SandboxRepository
+import com.trackferry.nativeapp.model.PlaybackNotice
+import com.trackferry.nativeapp.network.WriteTarget
+import com.trackferry.nativeapp.ui.BottomNotice
+import com.trackferry.nativeapp.ui.playlistRows
 import com.trackferry.nativeapp.design.DesignTokens
 import com.trackferry.nativeapp.design.LocalGlassBlurEnabled
 import com.trackferry.nativeapp.design.SpecFont
@@ -66,9 +70,15 @@ import com.trackferry.nativeapp.ui.FamilyDialog
 import com.trackferry.nativeapp.ui.HomeScreen
 import com.trackferry.nativeapp.ui.LibraryScreen
 import com.trackferry.nativeapp.ui.MoreHomeContent
+import com.trackferry.nativeapp.ui.SettingsRows
+import com.trackferry.nativeapp.ui.settingsDirectory
 import com.trackferry.nativeapp.ui.LocalListening
 import com.trackferry.nativeapp.ui.LocalFoldersEntry
 import com.trackferry.nativeapp.ui.SheetRoute
+import com.trackferry.nativeapp.ui.SleepButton
+import com.trackferry.nativeapp.ui.SpeakerSleepOptions
+import com.trackferry.nativeapp.ui.TimerReading
+import com.trackferry.nativeapp.data.SpeakerTimer
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.onNodeWithText
@@ -94,6 +104,31 @@ import kotlin.math.abs
 class SpecParityTest {
     @get:Rule
     val rule = createComposeRule()
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun nonMusicTagsShareTheSameHeightAndAlignTheirText() {
+        val words = listOf("故事", "睡前", "海浪声", "小鹿")
+        var selected = ""
+        rule.setContent {
+            TrackFerryTheme(ThemePreset.Mist) {
+                Column {
+                    com.trackferry.nativeapp.ui.NonMusicChips(words.take(3), listOf("故事"), true) { selected = it }
+                    com.trackferry.nativeapp.ui.NonMusicChips(words.takeLast(1), emptyList(), true) { selected = it }
+                }
+            }
+        }
+        val first = rule.onNodeWithTag("non-music.故事").fetchSemanticsNode().boundsInRoot
+        for (word in words) {
+            val button = rule.onNodeWithTag("non-music.$word").assertHasClickAction()
+            val bounds = button.fetchSemanticsNode().boundsInRoot
+            val text = rule.onNodeWithText(word, useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+            assertTrue(bounds.height == first.height && abs(text.center.y - bounds.center.y) <= 1f)
+            if (word == words.last()) assertTrue(bounds.left == first.left)
+            button.performClick()
+            rule.runOnIdle { assertTrue(selected == word) }
+        }
+    }
 
     private val spec: JSONObject by lazy {
         val candidates = listOf(
@@ -279,6 +314,32 @@ class SpecParityTest {
         rule.onNodeWithText("创建歌单").assertIsNotEnabled()
         rule.onNodeWithText(sources.first().name).performClick()
         rule.onNodeWithText("创建歌单").assertIsEnabled()
+    }
+
+    @Test
+    fun playlistNoticeKeepsEachActionOnItsOwnRow() {
+        val track = SandboxRepository().library.value.tracks.first()
+        var opened = ""
+        var progress = false
+        var retried = ""
+        val rows = listOf(
+            WriteTarget("a", "甲", "changed"),
+            WriteTarget("b", "乙", "queued"),
+            WriteTarget("c", "丙", "failed", "没有写入权限"),
+        ).flatMap { it.playlistRows("通勤", null, true, true) }
+        val notice = PlaybackNotice("通勤", true, playlist = PlaybackNotice.PlaylistResult(track, rows, { true }) { retried = it })
+        rule.setContent {
+            TrackFerryTheme(preset = ThemePreset.Night) {
+                Box(Modifier.width(360.dp)) {
+                    BottomNotice(notice, {}, onOpenPlaylist = { opened = it }, onProgress = { progress = true })
+                }
+            }
+        }
+        rule.onNodeWithTag("lists.notice").assertIsDisplayed()
+        rule.onNodeWithText("看歌单").performClick()
+        rule.onNodeWithText("看进度").performClick()
+        rule.onNodeWithText("重试").performScrollTo().performClick()
+        rule.runOnIdle { assertTrue(opened == "a" && progress && retried == "c") }
     }
 
     @Test
@@ -703,6 +764,24 @@ class SpecParityTest {
     }
 
     @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun testAndFlowCarryTheSameExpandableEvidence() {
+        val source = JSONObject("""{"id":123,"kind":"test","device_id":"d","outcome":"fetched","steps":[],"diagnosis":{"code":"T01","reason":"case","timeline":["reading"]}}""")
+        val run = com.trackferry.nativeapp.ui.parseStereoTestRunJson(source)
+        val flow = com.trackferry.nativeapp.ui.flowOfRun(source, { null }, { "" })
+        assertTrue(run.diagnosis != null && run.diagnosis == flow.diagnosis && run.id == flow.runId)
+        source.remove("diagnosis")
+        assertTrue(com.trackferry.nativeapp.ui.parseStereoTestRunJson(source).diagnosis == null)
+        rule.setContent { TrackFerryTheme(preset = ThemePreset.Night) {
+            com.trackferry.nativeapp.ui.DiagnosisSheet(JSONObject(run.diagnosis!!)) {}
+        } }
+        rule.mainClock.advanceTimeBy(900)
+        rule.onNodeWithTag("diagnosis.reason", useUnmergedTree = true).assertIsDisplayed()
+        val time = rule.onNodeWithTag("diagnosis.timeline", useUnmergedTree = true).assertIsDisplayed().fetchSemanticsNode()
+        assertTrue(time.config.getOrNull(SpecFont)?.first == DesignTokens.TypeSize.micro.value)
+    }
+
+    @Test
     fun wmaPreferenceUsesTheSpeakerSwitchAndDisablesDuringSave() {
         val checked = androidx.compose.runtime.mutableStateOf(false)
         val layout = DesignTokens.Layout
@@ -744,6 +823,61 @@ class SpecParityTest {
     }
 
     @Test
+    fun homeControlMoreOpensPlayerSettingsForMembers() {
+        var chosen: SheetRoute? = null
+        rule.setContent {
+            TrackFerryTheme(preset = ThemePreset.Mist) {
+                MoreHomeContent(ThemePreset.Mist, canSettings = false, canManageAnyAlarm = false,
+                    onOpenThemeSheet = {}, onOpenSubPage = { error("误入管理页") }, onPlayerPanel = { chosen = it })
+            }
+        }
+        rule.onNodeWithTag("listen.more.settings").performScrollTo().assertIsDisplayed().performClick()
+        rule.runOnIdle { assertTrue(chosen == SheetRoute.PlayerSettings) }
+    }
+
+    @Test
+    fun speakerTimerOpensAndOnlyOffersActionsForTheShownState() {
+        val name = "虚构的客厅音箱".repeat(5)
+        val opened = androidx.compose.runtime.mutableStateOf(false)
+        val timer = SpeakerTimer("active", 200_000L, 1_100_000L, "one")
+        val reading = androidx.compose.runtime.mutableStateOf(TimerReading(timer.copy(sampledAt = android.os.SystemClock.elapsedRealtime())))
+        val writes = mutableListOf<Int>()
+        val phone = mutableListOf<Int>()
+        var refreshed = false
+        rule.setContent {
+            TrackFerryTheme(preset = ThemePreset.Night) {
+                Column(Modifier.width(DesignTokens.Layout.folderListMinDp).verticalScroll(rememberScrollState())) {
+                    SleepButton(name, active = true, failed = false) { opened.value = true }
+                    if (opened.value) SpeakerSleepOptions(name, reading.value, null, true,
+                        refresh = { refreshed = true }, write = { writes.add(it) }, onPhone = { phone.add(it) })
+                }
+            }
+        }
+        rule.onNodeWithTag("speaker.sleep-timer.open").assertHeightIsEqualTo(DesignTokens.Layout.chipHeightDp)
+            .assertIsDisplayed().performClick()
+        fun option(key: String) = rule.onNodeWithTag("player.sleep.$key").performScrollTo().assertIsDisplayed()
+        option("song").assertIsNotEnabled()
+        listOf(15, 30, 45, 60).forEach { option(it.toString()).performClick() }
+        option("cancel").performClick()
+        rule.runOnIdle {
+            assertTrue(writes == listOf(15, 30, 45, 60, 0) && phone.isEmpty())
+            reading.value = TimerReading(timer.copy(state = "stopping"))
+        }
+        option("15").assertIsNotEnabled()
+        option("cancel").assertIsNotEnabled()
+        rule.runOnIdle { reading.value = TimerReading(error = "未确认") }
+        rule.onNodeWithTag("player.sleep.cancel").assertDoesNotExist()
+        option("refresh").performClick()
+        rule.runOnIdle {
+            assertTrue(refreshed)
+            reading.value = TimerReading(legacy = true)
+        }
+        option("30").performClick()
+        option("song").performClick()
+        rule.runOnIdle { assertTrue(phone == listOf(30, -1) && writes.size == 5) }
+    }
+
+    @Test
     fun listeningMoreOpensPlayerSettingsFromPlaySettings() {
         var chosen: SheetRoute? = null
         rule.setContent {
@@ -757,6 +891,21 @@ class SpecParityTest {
         rule.onNodeWithText("音箱").assertDoesNotExist()
         rule.onNodeWithText("播放设置").performClick()
         rule.runOnIdle { assertTrue(chosen == SheetRoute.PlayerSettings) }
+    }
+
+    @Test fun settingRowsAlignAcrossSwitchesAndLinks() {
+        val items = settingsDirectory(com.trackferry.nativeapp.model.ClientMeInfo(), true, true, true, true)
+            .filter { it.group == "find" && it.parent == null }
+        rule.setContent {
+            TrackFerryTheme(ThemePreset.Mist) {
+                SettingsRows(items, null, com.trackferry.nativeapp.model.ServerConfig(), { null }, {})
+            }
+        }
+        val left = items.map { row ->
+            rule.onNodeWithTag("settings.${row.id}").assertHeightIsEqualTo(DesignTokens.Layout.nowBarHeightDp).assertHasClickAction()
+            rule.onNodeWithText(row.title, useUnmergedTree = true).fetchSemanticsNode().boundsInRoot.left
+        }
+        assertTrue(left.distinct().size == 1)
     }
 
     @Test

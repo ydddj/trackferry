@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -209,13 +210,25 @@ func (s *Server) sessionItems(w http.ResponseWriter, r *http.Request, id string)
 	return items, index, true
 }
 
+// Null must not turn a conditional pause into an unconditional handoff.
+type sleepRevision struct{ value *string }
+
+func (v *sleepRevision) UnmarshalJSON(raw []byte) error {
+	if v.value != nil || json.Unmarshal(raw, &v.value) != nil || v.value == nil || *v.value == "" {
+		return errors.New("无效的定时版本")
+	}
+	return nil
+}
+
 func (s *Server) speakerPauseRun(w http.ResponseWriter, r *http.Request) {
+	r = r.WithContext(takeover.PlaybackRequest(r.Context()))
 	d, ok := s.target(w, r)
 	if !ok {
 		return
 	}
 	var req struct {
-		RunID int64 `json:"run_id"`
+		RunID         int64         `json:"run_id"`
+		ExpectedSleep sleepRevision `json:"expected_sleep_revision"`
 	}
 	if !readJSON(w, r, &req) {
 		return
@@ -225,7 +238,12 @@ func (s *Server) speakerPauseRun(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
 	defer cancel()
-	if err := s.Engine.PauseRun(ctx, d.DeviceID, d.Hardware, req.RunID); errors.Is(err, takeover.ErrSeekMoved) {
+	err := s.Engine.PauseRunIfSleepUnchanged(ctx, d.DeviceID, d.Hardware, req.RunID, req.ExpectedSleep.value)
+	if errors.Is(err, store.ErrSleepConflict) {
+		writeError(w, 409, "revision_conflict", err.Error())
+		return
+	}
+	if errors.Is(err, takeover.ErrSeekMoved) {
 		writeError(w, 409, "moved", "小爱已经换歌，保留当前播放")
 		return
 	} else if err != nil {
@@ -236,6 +254,7 @@ func (s *Server) speakerPauseRun(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) speakerReceive(w http.ResponseWriter, r *http.Request) {
+	r = r.WithContext(takeover.PlaybackRequest(r.Context()))
 	d, ok := s.target(w, r)
 	if !ok {
 		return
@@ -252,7 +271,7 @@ func (s *Server) speakerReceive(w http.ResponseWriter, r *http.Request) {
 		SessionMS  int64    `json:"session_ms"`
 		From       *relayed `json:"from"` // what another output plays, instead of items
 	}
-	if !tvJSON(w, r, &req) {
+	if !tvJSON(w, r, &req, nil) {
 		return
 	}
 	items := make([]takeover.Item, 0, len(req.Items)+len(req.TrackIDs))
@@ -270,12 +289,16 @@ func (s *Server) speakerReceive(w http.ResponseWriter, r *http.Request) {
 			writeError(w, 400, "bad_queue", "每次只发送一个队列")
 			return
 		}
+		whole := req.Index == -1 && req.From.Session != "" && req.From.Swap == nil
 		if items, req.Index, ok = s.relay(w, r, *req.From); !ok {
 			return
 		}
 		check = items[req.Index : req.Index+1] // the rest was taken from here
+		if whole {
+			req.Index = -1
+		}
 	}
-	if req.Index < 0 || req.Index >= len(items) || req.From == nil && len(items) > tv.MaxQueue || req.Position < 0 || req.Position > (7*24*time.Hour).Milliseconds() || len(req.List) > 300 || len(req.PlaylistID) > 512 ||
+	if len(items) == 0 || req.Index < -1 || req.Index == -1 && req.Position != 0 || req.Index >= len(items) || req.From == nil && len(items) > tv.MaxQueue || req.Position < 0 || req.Position > (7*24*time.Hour).Milliseconds() || len(req.List) > 300 || len(req.PlaylistID) > 512 ||
 		req.Mode != "" && req.Mode != takeover.ModeLoop && req.Mode != takeover.ModeShuffle && req.Mode != takeover.ModeOne && req.Mode != takeover.ModeOrder {
 		writeError(w, 400, "bad_queue", "队列或进度无效")
 		return
@@ -303,7 +326,10 @@ func (s *Server) speakerReceive(w http.ResponseWriter, r *http.Request) {
 		drift = *req.Drift
 	}
 	run, err := s.Dispatcher.ReceiveContinuation(r.Context(), d, items, req.Index, time.Duration(req.Position)*time.Millisecond,
-		takeover.Continuation{Drift: drift, Mode: req.Mode, List: req.List, PlaylistID: req.PlaylistID, SessionMS: req.SessionMS})
+		takeover.Continuation{OnSkipped: reportSkipped(w), Drift: drift, Mode: req.Mode, List: req.List, PlaylistID: req.PlaylistID, SessionMS: req.SessionMS})
+	if outputError(w, err) {
+		return
+	}
 	if err != nil {
 		writeError(w, 409, "cannot_handoff", err.Error())
 		return
@@ -336,7 +362,7 @@ func (s *Server) confirmSpeakerHandoff(w http.ResponseWriter, r *http.Request, d
 					}
 					confirmed = true
 					s.Dispatcher.Tag(d.DeviceID, me)
-					writeJSON(w, 200, map[string]any{"run_id": run.ID, "took": took(me, had), "confirmed": true})
+					writeJSON(w, 200, map[string]any{"run_id": run.ID, "took": took(me, had), "confirmed": true, "skipped": skippedCount(w)})
 					return
 				}
 			}

@@ -43,6 +43,12 @@ public interface ITrackFerryApiClient : IDisposable
     Task<ApiActionResult> SendSpeakerControlAsync(string deviceId, string action, int? volume = null, CancellationToken ct = default, long? positionMs = null);
     Task<ApiActionResult> PlayTrackOnSpeakerAsync(string deviceId, TrackItem track, CancellationToken ct = default);
 
+    Task<SpeakerSleepReply> GetSpeakerSleepAsync(string deviceId, CancellationToken ct = default)
+        => Task.FromResult(new SpeakerSleepReply(SpeakerSleepResult.Unconfirmed));
+
+    Task<SpeakerSleepReply> SetSpeakerSleepAsync(string deviceId, int minutes, string expectedRevision, CancellationToken ct = default)
+        => Task.FromResult(new SpeakerSleepReply(SpeakerSleepResult.Unconfirmed));
+
     // 3. 音乐闹钟
     Task<IReadOnlyList<SpeakerAlarm>> GetAlarmsAsync(CancellationToken ct = default);
     Task<ApiActionResult> ToggleAlarmAsync(long alarmId, bool enabled, CancellationToken ct = default);
@@ -111,7 +117,7 @@ public interface ITrackFerryApiClient : IDisposable
     Task<ApiActionResult> AcquireTrackToLibraryAsync(string title, string artist, string? onlineKey = null, CancellationToken ct = default);
     Task<ApiActionResult> AcquireTrackForPlaylistsAsync(TrackItem track, IReadOnlyList<string> playlistIds, CancellationToken ct = default);
     Task<(bool Ok, PlaylistItem? Created, string Message)> CreateServerPlaylistAsync(string name, string source = "local", CancellationToken ct = default);
-    Task<ApiActionResult> AddTrackToServerPlaylistsAsync(IReadOnlyList<string> playlistIds, TrackItem track, CancellationToken ct = default);
+    Task<PlaylistWriteResult> AddTrackToServerPlaylistsAsync(IReadOnlyList<string> playlistIds, TrackItem track, CancellationToken ct = default);
     Task<IReadOnlyList<ChartPlatformInfo>> GetChartPlatformsAsync(CancellationToken ct = default);
     Task<IReadOnlyList<ChartDetailInfo>> GetChartsOfPlatformAsync(string platform, CancellationToken ct = default);
     Task<IReadOnlyList<TrackItem>> GetChartTracksAsync(string platform, string chartKey, CancellationToken ct = default);

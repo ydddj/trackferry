@@ -5,13 +5,16 @@ import (
 	crand "crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math/rand/v2"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
+	"trackferry/internal/diagnosis"
 	"trackferry/internal/tv"
 )
 
@@ -28,8 +31,8 @@ var (
 )
 
 type job struct {
-	cmd  *tv.Command // nil: the song is over, go on by the mode
-	auto bool
+	cmd   *tv.Command // nil: the song is over, go on by the mode
+	entry string
 }
 
 // player drives one device and reports it to the TV remote as if it were a TrackFerry TV.
@@ -39,6 +42,7 @@ type player struct {
 	r        Renderer
 	remote   *tv.Remote
 	prepare  Prepare
+	warm     func(tv.Ref)
 	progress func(context.Context, tv.Playback)
 	log      *slog.Logger
 
@@ -56,6 +60,7 @@ type player struct {
 	sessionMS  int64
 	revision   string
 	entry      string
+	loadID     string // 本条目确认开播的加载指令。只在串行执行指令和曲终的 work 中读写。
 	entries    int
 	media      Media
 	last       Status
@@ -90,6 +95,9 @@ func (p *player) run(ctx context.Context) {
 	t := time.NewTicker(tickEvery)
 	defer t.Stop()
 	for {
+		p.mu.Lock()
+		observed := p.entry
+		p.mu.Unlock()
 		sctx, cancel := context.WithTimeout(ctx, statusFor)
 		st, err := p.r.Status(sctx)
 		cancel()
@@ -110,7 +118,9 @@ func (p *player) run(ctx context.Context) {
 				p.log.Info("投放　设备回来了", "设备", p.name)
 			}
 			p.lost = 0
-			p.observe(st)
+			if observed == p.entry {
+				p.observe(st)
+			}
 		}
 		// A device that does not answer stops reporting, so every screen shows it offline.
 		report := p.lost < lostAfter
@@ -180,7 +190,7 @@ func (p *player) observe(st Status) {
 	if over {
 		p.advancing = true
 		select {
-		case p.jobs <- job{auto: true}:
+		case p.jobs <- job{entry: p.entry}:
 		default:
 			p.advancing = false
 		}
@@ -241,12 +251,33 @@ func (p *player) work(ctx context.Context) {
 		case j := <-p.jobs:
 			jctx, cancel := context.WithTimeout(ctx, commandFor)
 			if j.cmd == nil {
-				p.ended(jctx)
+				// Preparation keeps the previous song playing. Its queued
+				// end may arrive after a replacement has taken ownership.
+				p.mu.Lock()
+				current := j.entry == p.entry
+				if !current {
+					p.advancing = false
+				}
+				p.mu.Unlock()
+				if current {
+					p.ended(jctx)
+				}
 			} else {
+				start := time.Now()
 				err := p.do(jctx, *j.cmd)
 				r := tv.Result{ID: j.cmd.ID, State: "done"}
 				if err != nil {
 					r.State, r.Message = "failed", err.Error()
+					kind := "DLNA"
+					if strings.HasPrefix(p.id, "cast-") {
+						kind = "Chromecast"
+					}
+					stage := "执行指令"
+					var step *castFailure
+					if errors.As(err, &step) {
+						stage = step.stage
+					}
+					r.Diagnosis = diagnosis.New("C01", kind+" 在「"+stage+"」这一步失败。", fmt.Sprintf("本次指令含 %d 首，耗时 %d ms，结果 failed。", len(j.cmd.Items), time.Since(start).Milliseconds()), "点「重新搜索设备」，核对这台设备是否仍出现在投屏列表中。", "cast", "重新搜索设备")
 					p.log.Info("投放　操作没完成", "设备", p.name, "动作", j.cmd.Action, "原因", err.Error())
 				}
 				p.mu.Lock()
@@ -402,10 +433,28 @@ func (p *player) start(ctx context.Context, i int, pos time.Duration) error {
 		return errors.New("曲目不在队列里")
 	}
 	ref := p.queue[i]
+	p.mu.Unlock()
+	m, err := p.prepare(ctx, ref)
+	if err != nil {
+		return err
+	}
+	return p.startPrepared(ctx, i, pos, m)
+}
+
+type castFailure struct {
+	stage string
+	error
+}
+
+func (e *castFailure) Unwrap() error { return e.error }
+
+func (p *player) startPrepared(ctx context.Context, i int, pos time.Duration, m Media) error {
+	p.mu.Lock()
 	p.index, p.loading, p.held, p.sawPlaying, p.away = i, true, false, false, false
 	p.finished = false
 	p.entries++
 	p.entry = p.revision + "-" + strconv.Itoa(p.entries)
+	p.loadID = "" // 自动切歌、单曲重播也换了条目，不能再撤回上一次加载。
 	p.last = Status{State: Buffering, Position: pos, Volume: p.last.Volume}
 	p.mu.Unlock()
 	done := func(m Media) {
@@ -413,14 +462,9 @@ func (p *player) start(ctx context.Context, i int, pos time.Duration) error {
 		p.media, p.loading, p.loadedAt = m, false, time.Now()
 		p.mu.Unlock()
 	}
-	m, err := p.prepare(ctx, ref)
-	if err != nil {
-		done(Media{})
-		return err
-	}
 	if err := p.r.Load(ctx, m, pos); err != nil {
 		done(m)
-		return err
+		return &castFailure{"发送音频地址", err}
 	}
 	done(m)
 	// A device takes the address at once and fetches it after; it has started only once it plays.
@@ -430,11 +474,15 @@ func (p *player) start(ctx context.Context, i int, pos time.Duration) error {
 		if err == nil && st.State == Playing {
 			p.mu.Lock()
 			p.sawPlaying = true
+			queue, mode := p.queue, p.mode
 			p.mu.Unlock()
+			if p.warm != nil && len(queue) > 1 && (mode != "order" || i+1 < len(queue)) {
+				p.warm(queue[(i+1)%len(queue)])
+			}
 			return nil
 		}
 		if err == nil && st.State == Failed {
-			return errors.New("设备放不了这首歌")
+			return &castFailure{"设备回报播放错误", errors.New("设备放不了这首歌")}
 		}
 		select {
 		case <-ctx.Done():
@@ -442,12 +490,13 @@ func (p *player) start(ctx context.Context, i int, pos time.Duration) error {
 		case <-time.After(tickEvery / 2):
 		}
 	}
-	return errors.New("设备没有开始播放")
+	return &castFailure{"等待设备回报在播", errors.New("设备没有开始播放")}
 }
 
 func (p *player) do(ctx context.Context, c tv.Command) error {
 	p.mu.Lock()
 	n, index, state, revision := len(p.queue), p.index, p.last.State, p.revision
+	entry, url := p.entry, p.media.URL
 	p.mu.Unlock()
 	if (c.Action == "jump" || c.Action == "remove") && c.Revision != "" && c.Revision != revision {
 		return tv.ErrMoved // the list changed since the command was taken: that place is another song's now
@@ -456,6 +505,11 @@ func (p *player) do(ctx context.Context, c tv.Command) error {
 	case "load":
 		if c.Index < 0 || c.Index >= len(c.Items) {
 			return errors.New("选中的曲目不在队列里")
+		}
+		// Keep the source and its queue until the target file is ready.
+		prepared, err := p.prepare(ctx, c.Items[c.Index])
+		if err != nil {
+			return &castFailure{"准备音频", err}
 		}
 		p.mu.Lock()
 		p.queue, p.revision = slices.Clip(c.Items), token()
@@ -472,7 +526,11 @@ func (p *player) do(ctx context.Context, c tv.Command) error {
 			start = 0
 		}
 		p.mu.Unlock()
-		return p.start(ctx, start, time.Duration(c.Position)*time.Millisecond)
+		if err := p.startPrepared(ctx, start, time.Duration(c.Position)*time.Millisecond, prepared); err != nil {
+			return err
+		}
+		p.loadID = c.ID
+		return nil
 	case "insert":
 		if len(c.Items) != 1 {
 			return errors.New("每次只加一首")
@@ -515,7 +573,31 @@ func (p *player) do(ctx context.Context, c tv.Command) error {
 		}
 		return p.r.Play(ctx)
 	case "pause", "stop":
+		// 遥控器提交时只知道上次心跳。指令排队期间可能已经换歌，
+		// 也可能被别的应用接管，撤回前再核对设备实际加载的地址。
+		if c.Action == "pause" && c.UndoLoad == "" && (c.Entry != "" && c.Entry != entry || c.Revision != "" && c.Revision != revision) {
+			return tv.ErrMoved
+		}
+		if c.UndoLoad != "" {
+			if c.UndoLoad != p.loadID {
+				return tv.ErrMoved
+			}
+			st, err := p.r.Status(ctx)
+			if err != nil {
+				return err
+			}
+			if st.URL == "" || st.URL != url {
+				return tv.ErrMoved
+			}
+		}
 		p.mu.Lock()
+		if c.UndoLoad != "" {
+			if p.away || p.advancing || p.finished {
+				p.mu.Unlock()
+				return tv.ErrMoved
+			}
+			p.loadID = ""
+		}
 		p.held = true
 		away := p.away
 		p.mu.Unlock()

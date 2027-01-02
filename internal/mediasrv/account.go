@@ -6,8 +6,10 @@ package mediasrv
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"net"
 	"net/http"
@@ -18,6 +20,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	tags "trackferry/internal/audio"
 )
 
 // Account is what is kept of a linked server.
@@ -133,11 +137,13 @@ func (b *base) Linked() bool {
 
 // Ready: linked, and the last call did not fail to reach it (or that was a while ago).
 func (b *base) Ready() bool {
-	if !b.Linked() {
-		return false
-	}
+	return b.Linked() && !b.CoolingDown()
+}
+
+// CoolingDown distinguishes a temporary failure from a missing or expired account.
+func (b *base) CoolingDown() bool {
 	f := b.failed.Load()
-	return f == nil || time.Since(f.at) > 30*time.Second
+	return f != nil && time.Since(f.at) <= 30*time.Second
 }
 
 func (b *base) account() (Account, error) {
@@ -284,17 +290,44 @@ func image(resp *http.Response) (*http.Response, error) {
 	return resp, nil
 }
 
-// formats are the files speakers decode, by suffix or container.
-var formats = map[string]string{"mp3": "mp3", "flac": "flac", "m4a": "m4a", "mp4": "m4a", "aac": "aac", "ogg": "ogg", "oga": "ogg", "wav": "wav"}
+// AudioScope separates conversions even when accounts reuse the same media IDs.
+func (b *base) AudioScope() string {
+	a, err := b.account()
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(b.kind+"\x00"+a.URL+"\x00"+a.User+"\x00"+a.UserID+fmt.Sprint(a.LinkedMS))))
+}
 
-// format names a song's format the way the library does; "" when speakers cannot play it.
+// Traditional direct-play suffixes and containers.
+var formats = map[string]string{"mp3": "mp3", "flac": "flac", "m4a": "m4a", "mp4": "m4a", "aac": "aac", "ogg": "ogg", "oga": "ogg", "wav": "wav", "wma": "wma", "ms-wma": "wma"}
+
+// Format names the original. Some formats need conversion on playback.
 func format(suffix, codec string) string {
+	if strings.Contains(strings.ToLower(codec), "dts") {
+		return "dts"
+	}
+	switch strings.ToLower(codec) {
+	case "wma", "wmav1", "wmav2", "wmapro", "wmalossless", "wmavoice":
+		return "wma"
+	}
 	f := formats[strings.ToLower(strings.TrimPrefix(suffix, "."))]
+	if f == "" {
+		f = tags.ExtendedFormat(suffix)
+	}
+	if f == "" || f == "ogg" {
+		if ext := tags.ExtendedFormat(codec); ext != "" {
+			return ext
+		}
+	}
 	if f == "m4a" && strings.EqualFold(codec, "alac") {
 		return "alac"
 	}
 	if f == "ogg" && codec != "" && !strings.EqualFold(codec, "vorbis") {
-		return "" // Opus and FLAC in Ogg: not every speaker plays them
+		if strings.EqualFold(codec, "flac") {
+			return "oga"
+		}
+		return ""
 	}
 	return f
 }

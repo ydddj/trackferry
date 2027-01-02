@@ -265,6 +265,7 @@ type tvTrack struct {
 	Album      string `json:"album,omitempty"`
 	AlbumID    string `json:"album_id,omitempty"`
 	DurationMS int64  `json:"duration_ms"`
+	Format     string `json:"format,omitempty"`
 	Cover      string `json:"cover,omitempty"`
 	// 在线歌：出自哪个音源、背后的原始平台（Subsonic 服务器上的歌），以及是不是只知道歌名
 	Source string `json:"source,omitempty"`
@@ -343,6 +344,8 @@ func (s *Server) tvQueue(w http.ResponseWriter, r *http.Request) {
 	var name string
 	var songs []listSong
 	var from *listSource
+	window := q.Get("window") == "1"
+	var total int
 	if q.Get("source") == "random" { // what comes after a song that was put on alone, as in the browser
 		name = "接着随机放"
 		for _, id := range s.following(listrules.Follow) {
@@ -352,8 +355,20 @@ func (s *Server) tvQueue(w http.ResponseWriter, r *http.Request) {
 		}
 	} else {
 		var ok bool
-		if name, songs, from, ok = s.collectList(w, r, q.Get("source"), q.Get("id"), q.Get("name"), picks, q.Get("only"), q.Get("order"), false); !ok {
+		if name, songs, from, total, ok = s.tvList(w, r, q.Get("source"), q.Get("id"), q.Get("name"), picks, q.Get("only"), q.Get("order"), window, false); !ok {
 			return
+		}
+	}
+	key, rules := s.playlistScope(r, q.Get("source"), q.Get("id"), q.Get("only"))
+	resume := s.resumeOf(r.Context(), key, rules, songs)
+	body := map[string]any{"name": name, "playlist_id": key, "listening": rules, "resume": resume}
+	if window {
+		body["total"] = max(total, len(songs))
+		if len(songs) > tv.MaxQueue {
+			var ok bool
+			if songs, ok = tvQueueWindow(w, r, songs, resume, rules.Ordered, body); !ok {
+				return
+			}
 		}
 	}
 	out := make([]tvTrack, 0, len(songs))
@@ -368,9 +383,7 @@ func (s *Server) tvQueue(w http.ResponseWriter, r *http.Request) {
 		out = append(out, tvTrack{Online: x.Online, Title: x.Title, Artist: x.Artist, Album: x.Album, DurationMS: x.DurationMS, Cover: x.Cover,
 			Source: x.Source, Origin: x.Origin, ByName: named})
 	}
-	key, rules := s.playlistScope(r, q.Get("source"), q.Get("id"), q.Get("only"))
-	resume := s.resumeOf(r.Context(), key, rules, songs)
-	body := map[string]any{"name": name, "tracks": out, "playlist_id": key, "listening": rules, "resume": resume}
+	body["tracks"] = out
 	if from != nil {
 		var managers []store.ListManager
 		if s.Store != nil && !from.list.ReadOnly && from.list.ID != "favorites" {

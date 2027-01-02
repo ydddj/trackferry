@@ -42,7 +42,7 @@ type TrackRow struct {
 	DiscNo  int `json:"disc_no,omitempty"`
 	// FilePath 保存远程曲库服务器上报的原始磁盘/逻辑路径，仅供后端构树与脱敏计算，禁止直接序列化输出。
 	FilePath string `json:"-"`
-	// Cue is immutable and only present on verified independent songs.
+	// Cue also protects listed cuts before their first conversion.
 	Cue *media.Cue `json:"-"`
 	// ListRoot is populated only on the published index. Physical paths never include it.
 	ListRoot string `json:"-"`
@@ -106,6 +106,40 @@ func (s *Store) Tracks(ctx context.Context) ([]TrackRow, error) {
 	return rows, err
 }
 
+// SQLite 每次读文本都会分配新字符串。只在本次读库期间共用常见字段，
+// 对几乎每首都不同的标签也限制临时表大小。
+type trackStrings map[string]string
+
+func (pool trackStrings) share(s string) string {
+	if s == "" {
+		return ""
+	}
+	if old, ok := pool[s]; ok {
+		return old
+	}
+	if len(pool) >= 64<<10 {
+		clear(pool)
+	}
+	pool[s] = s
+	return s
+}
+
+func (pool trackStrings) compact(t *TrackRow) {
+	t.Root = pool.share(t.Root)
+	t.Artist = pool.share(t.Artist)
+	t.Album = pool.share(t.Album)
+	t.AlbumID = pool.share(t.AlbumID)
+	t.Format = pool.share(t.Format)
+	if t.Cover == t.Path {
+		t.Cover = t.Path
+	} else {
+		t.Cover = pool.share(t.Cover)
+	}
+	if t.GUID != "" && strings.HasSuffix(t.Path, t.GUID) {
+		t.GUID = t.Path[len(t.Path)-len(t.GUID):]
+	}
+}
+
 // TrackSnapshot reads rows and their change-log watermark in the same WAL snapshot.
 func (s *Store) TrackSnapshot(ctx context.Context) ([]TrackRow, int64, error) {
 	tx, err := s.rd.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
@@ -126,20 +160,32 @@ func (s *Store) TrackSnapshot(ctx context.Context) ([]TrackRow, int64, error) {
 		return nil, 0, err
 	}
 	out := make([]TrackRow, 0, count)
+	pool := trackStrings{}
 	defer rows.Close()
 	for rows.Next() {
-		var t TrackRow
-		if err := scanTrack(rows, &t); err != nil {
+		out = append(out, TrackRow{})
+		t := &out[len(out)-1]
+		if err := scanTrack(rows, t); err != nil {
 			return nil, 0, err
 		}
-		out = append(out, t)
+		pool.compact(t)
 	}
 	return out, version, rows.Err()
 }
 
-// ServerTracks reads one music server's indexed tracks keyed by path, streaming directly into
-// the pre-sized map so large libraries avoid allocating an intermediate full-library slice.
-func (s *Store) ServerTracks(ctx context.Context, prefix string) (map[string]TrackRow, error) {
+// ServerTrackSet 里的曲目可能来自已发布的索引，只能读。删键只影响本轮同步。
+type ServerTrackSet map[string]*TrackRow
+
+func (m ServerTrackSet) Get(path string) TrackRow {
+	if t := m[path]; t != nil {
+		return *t
+	}
+	return TrackRow{}
+}
+
+// ServerTracks 以同一个读事务里的原始记录为准。完全相同才借用索引里的
+// 行和路径。显示用的收藏、歌名、隐藏曲目和未发布的变更都不能代替库里的值。
+func (s *Store) ServerTracks(ctx context.Context, prefix string, indexed func(string) *TrackRow) (ServerTrackSet, error) {
 	tx, err := s.rd.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
@@ -149,7 +195,7 @@ func (s *Store) ServerTracks(ctx context.Context, prefix string) (map[string]Tra
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM tracks WHERE guid <> '' AND substr(path, 1, length(?)) = ?`, prefix, prefix).Scan(&count); err != nil {
 		return nil, err
 	}
-	out := make(map[string]TrackRow, count)
+	out := make(ServerTrackSet, count)
 	if count == 0 {
 		return out, nil
 	}
@@ -158,12 +204,21 @@ func (s *Store) ServerTracks(ctx context.Context, prefix string) (map[string]Tra
 		return nil, err
 	}
 	defer rows.Close()
+	pool := trackStrings{}
+	var t TrackRow
 	for rows.Next() {
-		var t TrackRow
+		t = TrackRow{}
 		if err := scanTrack(rows, &t); err != nil {
 			return nil, err
 		}
-		out[t.Path] = t
+		if indexed != nil {
+			if old := indexed(t.Path); old != nil && *old == t {
+				out[old.Path] = old
+				continue
+			}
+		}
+		pool.compact(&t)
+		out[t.Path] = new(t)
 	}
 	return out, rows.Err()
 }
@@ -209,7 +264,8 @@ func saveTracks(ctx context.Context, tx *sql.Tx, scanID int64, changed []TrackRo
 			var id int64
 			var cue string
 			if t.Cue != nil {
-				if t.Cue.Version == "" || t.Cue.CacheID == "" {
+				pending := t.Cue.Local == nil && t.Cue.Source.Scope != "" && t.GUID != "" && t.Path == "fn:"+t.GUID && t.Format == "mp3" && t.Size == 0
+				if t.Cue.CacheID == "" || t.Cue.Version == "" && !pending {
 					return errors.New("未验证的分轨")
 				}
 				b, err := json.Marshal(t.Cue)
@@ -681,32 +737,17 @@ func (s *Store) CueRejectionsForScope(ctx context.Context, scope string) (map[st
 	return out, rows.Err()
 }
 
-type CueChecks struct {
-	Verified       []TrackRow
-	Drop           []int64
-	Reject, Forget map[string]CueRejection
-}
-
-// Commit the song and its rejection together, even if the worker is stopped
-// mid-batch. A complete listing also forgets source versions that disappeared.
-func (s *Store) SaveCueChecks(ctx context.Context, scanID int64, c CueChecks) error {
-	if len(c.Verified)+len(c.Drop)+len(c.Reject)+len(c.Forget) == 0 {
-		return nil
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
+// Restore only IDs reserved for this exact source by pre-upgrade scans.
+func reservedCueIDs(ctx context.Context, tx *sql.Tx, tracks []TrackRow, forget map[string]CueRejection) (map[string]int64, error) {
 	var ids map[string]int64
-	if len(c.Forget) > 0 && len(c.Verified) > 0 {
+	if len(forget) > 0 && len(tracks) > 0 {
 		ids = make(map[string]int64)
-		for _, t := range c.Verified {
+		for _, t := range tracks {
 			if t.ID != 0 || t.Cue == nil || t.Cue.Source.Scope == "" {
 				continue
 			}
 			key := t.CueFingerprint()
-			r := c.Forget[key]
+			r := forget[key]
 			if r.TrackID <= 0 || r.Scope != t.Cue.Source.Scope {
 				continue
 			}
@@ -715,33 +756,41 @@ func (s *Store) SaveCueChecks(ctx context.Context, scanID int64, c CueChecks) er
 			var owned bool
 			if err := tx.QueryRowContext(ctx, `SELECT count(*)=1 AND count(*) FILTER (WHERE fingerprint=? AND scope=?)=1
 				FROM cue_rejections WHERE track_id=?`, key, r.Scope, r.TrackID).Scan(&owned); err != nil {
-				return err
+				return nil, err
 			}
 			if owned {
 				ids[t.Path] = r.TrackID
 			}
 		}
 	}
-	if err := saveTracks(ctx, tx, scanID, c.Verified, nil, ids); err != nil {
-		return err
+	return ids, nil
+}
+
+// MeasureCues changes only the measured fields of the exact cache generation.
+// The contiguous change-log entries and all rows commit together.
+func (s *Store) MeasureCues(ctx context.Context, tracks map[string]TrackRow) (int64, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
 	}
-	if len(c.Drop) > 0 {
-		if err := dropTracks(ctx, tx, c.Drop); err != nil {
-			return err
+	defer tx.Rollback()
+	var version int64
+	for prior, t := range tracks {
+		data, err := json.Marshal(t.Cue)
+		if err != nil {
+			return 0, err
+		}
+		result, err := tx.ExecContext(ctx, `UPDATE tracks SET cue=?,size=?,duration_ms=?,sample_rate=? WHERE id=? AND path=? AND guid=? AND json_extract(NULLIF(cue,''),'$.CacheID')=?`, string(data), t.Size, t.DurationMS, t.SampleRate, t.ID, t.Path, t.GUID, prior)
+		if err != nil {
+			return 0, err
+		}
+		if n, _ := result.RowsAffected(); n != 1 {
+			return 0, ErrSnapshotChanged
+		}
+		version, err = recordLibraryChangeTx(ctx, tx, EntityTrack, strconv.FormatInt(t.ID, 10), ChangeUpsert)
+		if err != nil {
+			return 0, err
 		}
 	}
-	for key, r := range c.Reject {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO cue_rejections(fingerprint,reason,retry_after_ms,scope,track_id) VALUES(?,?,?,?,?)
-			ON CONFLICT(fingerprint) DO UPDATE SET reason=excluded.reason, retry_after_ms=excluded.retry_after_ms,
-			scope=excluded.scope, track_id=excluded.track_id WHERE cue_rejections.scope IN ('', excluded.scope)`,
-			key, r.Reason, r.RetryAfterMS, r.Scope, r.TrackID); err != nil {
-			return err
-		}
-	}
-	for key, r := range c.Forget {
-		if _, err := tx.ExecContext(ctx, "DELETE FROM cue_rejections WHERE fingerprint=? AND scope=?", key, r.Scope); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
+	return version, tx.Commit()
 }

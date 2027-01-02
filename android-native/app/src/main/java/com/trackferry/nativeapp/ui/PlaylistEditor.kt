@@ -1,5 +1,6 @@
 package com.trackferry.nativeapp.ui
 
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.Checkbox
@@ -92,7 +93,7 @@ internal fun PlaylistEditDialog(
                 val loaded = members
                 when {
                     loaded == null -> if (error == null) PlaybackSpinner()
-                    loaded.isEmpty() -> Text("还没有家庭成员，请先在「设置 → 家庭成员」添加。", color = palette.ink2, fontSize = T.caption)
+                    loaded.isEmpty() -> Text("还没有家庭成员，请先在「设置 → 设备与安全 → 家庭成员」添加。", color = palette.ink2, fontSize = T.caption)
                     else -> Column {
                         loaded.forEach { (id, label) ->
                             val checked = id in picked
@@ -110,7 +111,7 @@ internal fun PlaylistEditDialog(
             }
         }
         error?.let { Text(it, color = palette.bad, fontSize = T.caption) }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(L.spaceMdDp, Alignment.End)) {
+        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(L.spaceMdDp, Alignment.End)) {
             PwaButton("取消", kind = PwaBtnKind.Quiet, small = true, enabled = !saving, onClick = onClose)
             PwaButton(if (saving) "正在处理" else mode.confirm, enabled = valid && !saving, small = true,
                 kind = if (mode == PlaylistEdit.Delete) PwaBtnKind.Danger else PwaBtnKind.Primary,

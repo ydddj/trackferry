@@ -1,5 +1,10 @@
 package com.trackferry.nativeapp.ui
 
+import androidx.activity.compose.PredictiveBackHandler
+import com.trackferry.ui.CoverPlace
+import com.trackferry.ui.CoverOverlay
+import com.trackferry.ui.LocalCoverMotion
+import com.trackferry.ui.rememberCoverMotion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
@@ -45,9 +50,7 @@ import androidx.compose.ui.unit.lerp
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -157,7 +160,8 @@ import com.trackferry.nativeapp.model.PlaybackSnapshot
 import com.trackferry.nativeapp.model.TalkLoadStatus
 import com.trackferry.nativeapp.model.TalkUiState
 import com.trackferry.nativeapp.model.Track
-import com.trackferry.nativeapp.stage.CoverArtwork
+import com.trackferry.nativeapp.network.baseUrlFor
+import com.trackferry.nativeapp.stage.PlayingArtwork
 import com.trackferry.nativeapp.stage.LocalCoverAuthToken
 import com.trackferry.nativeapp.stage.WaterStageBackground
 import com.trackferry.nativeapp.stage.LocalWaterShow
@@ -284,6 +288,7 @@ fun TrackFerryRoot(
     val dataRevision by app.networkRepository.dataRevision.collectAsState()
 
     var activeTab by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(RootTab.Home) }
+    var expandedFrom by remember { mutableStateOf<RootTab?>(null) }
     val previousTab = remember { arrayOf(activeTab) }
     SideEffect { previousTab[0] = activeTab }
     var pendingLibraryRoute by remember { mutableStateOf<LibraryRoute?>(null) }
@@ -292,6 +297,7 @@ fun TrackFerryRoot(
     val batch = batchHost.value?.takeIf { activeTab == RootTab.Library && it.active }
     var dockSmall by remember { mutableStateOf(false) }
     LaunchedEffect(activeTab) {
+        if (activeTab != RootTab.Home) expandedFrom = null
         dockSmall = false
         com.trackferry.nativeapp.core.DiagLog.i("页面", activeTab.name)
     }
@@ -330,6 +336,7 @@ fun TrackFerryRoot(
     // 每次从点歌记录或此刻页进流转都换一个号，同一条再点也会重新定位
     var flowPickKey by remember { mutableIntStateOf(0) }
     var linkXiaomi by remember { mutableStateOf(false) }
+    var pendingSetting by remember { mutableStateOf<String?>(null) }
     var hideVoiceHint by remember { mutableStateOf(app.preferences.loadHideVoiceHint()) }
     var moreVisits by remember { mutableIntStateOf(0) }
     // 和 ListSession 认的身份一致：地址变化、重新确认身份都不换会话
@@ -384,7 +391,7 @@ fun TrackFerryRoot(
     LaunchedEffect(openExperience) {
         if (openExperience && currentMe.userId > 0) {
             if (currentMe.canChangeMode || currentMe.experienceMode == "legacy") {
-                if (sheetStack.lastOrNull() != SheetRoute.Account) sheetStack.clear()
+                if (sheetStack.lastOrNull() !in listOf(SheetRoute.Account, SheetRoute.Sessions)) sheetStack.clear()
                 sheetStack.add(SheetRoute.Experience)
             } else {
                 sheetStack.clear()
@@ -586,6 +593,15 @@ fun TrackFerryRoot(
         val mvOpen by remember { app.mv.show.map { it != null }.distinctUntilChanged() }.collectAsState(false)
         // 播放页重新打开或换到别的歌再回来时再取没取到的热评；停在同一首不动时不重复请求
         val playerPageVisible = isForeground && activeTab == RootTab.Home && !mvOpen
+        val speakerSleep = rememberSpeakerSleep(app, activeOutput, listSession, routeStatus.baseUrlFor(serverConfig),
+            allowed = currentMe.canUseHomeControl && currentMe.userId > 0 && !serverConfig.isSandboxMode &&
+                activeOutput.kind == OutputKind.XiaoAi && activeOutput.id == playback.outputTargetId)
+        val timerVisible = when (currentSheetRoute) {
+            SheetRoute.Sleep, SheetRoute.PlayerSettings, SheetRoute.Preload -> isForeground && !mvOpen
+            null -> playerPageVisible && !sheetPresent
+            else -> false
+        }
+        SyncSpeakerSleep(speakerSleep, timerVisible, currentSheetRoute, liveSnapshot.connected)
         LaunchedEffect(playerPageVisible, currentTrack?.id) {
             val track = currentTrack ?: return@LaunchedEffect
             if (!playerPageVisible || serverConfig.isSandboxMode) return@LaunchedEffect
@@ -608,8 +624,11 @@ fun TrackFerryRoot(
         val pageSource = hazeState.takeIf { target == BackdropTarget.Page }
         val sheetSource = sheetHazeState.takeIf { target == BackdropTarget.Sheet }
         val showWater = remember { { picture: WaterPicture -> waterPicture = picture } }
+        val flight = rememberCoverMotion(currentTrack != null && android.animation.ValueAnimator.areAnimatorsEnabled())
         CompositionLocalProvider(
+            LocalCoverMotion provides flight,
             LocalListSession provides listSession,
+            LocalSpeakerSleep provides speakerSleep,
             LocalBatchBar provides batchHost,
             LocalTrackFerryActions provides actions,
             LocalMv provides mvEntry,
@@ -623,6 +642,19 @@ fun TrackFerryRoot(
             LocalPlaybackClock provides app.playbackStore.clock,
             LocalWaterShow provides showWater,
         ) {
+            var problem by remember(serverConfig) { mutableStateOf<org.json.JSONObject?>(null) }
+            LaunchedEffect(serverConfig) { com.trackferry.nativeapp.network.AdminApiHelper.failures.collect { problem = it } }
+            problem?.let { report ->
+                CompositionLocalProvider(LocalDiagnosisGo provides { destination ->
+                    if (destination == "search") activeTab = RootTab.Search
+                    else {
+                        linkXiaomi = destination == "xiaomi"
+                        pendingSetting = destination
+                        pendingMoreSubPage = if (destination == "speakers") MoreSubPage.Speakers else MoreSubPage.Settings
+                        activeTab = RootTab.More
+                    }
+                }) { DiagnosisSheet(report) { problem = null } }
+            }
             // 首页临时面板比退到桌面优先，先登记页面的兜底返回。
             BackHandler(enabled = isForeground && activeTab == RootTab.Home && sheetStack.isEmpty()) {
                 val now = android.os.SystemClock.elapsedRealtime()
@@ -632,6 +664,16 @@ fun TrackFerryRoot(
                 } else {
                     backAt = now
                     android.widget.Toast.makeText(view.context, "再按一次返回桌面", android.widget.Toast.LENGTH_SHORT).show()
+                }
+            }
+            // 仅从播放条展开时，返回才回到原来的标签。页面和抽屉里的返回仍优先。
+            PredictiveBackHandler(enabled = playerPageVisible && currentTrack != null && expandedFrom != null && !covered) { events ->
+                try {
+                    events.collect { flight?.preview(it.progress) }
+                    expandedFrom?.let { activeTab = it }
+                } catch (cancel: kotlinx.coroutines.CancellationException) {
+                    flight?.cancelPreview()
+                    throw cancel
                 }
             }
             val animateHome = playerPageVisible && !covered
@@ -727,6 +769,7 @@ fun TrackFerryRoot(
                                             onGo = { go ->
                                                 app.haptics.lightTick()
                                                 linkXiaomi = go == NoticeGo.LinkAccount
+                                                pendingSetting = "listen".takeIf { go == NoticeGo.Settings }
                                                 pendingMoreSubPage = if (go == NoticeGo.Speakers) MoreSubPage.Speakers else MoreSubPage.Settings
                                                 activeTab = RootTab.More
                                             },
@@ -882,7 +925,7 @@ fun TrackFerryRoot(
                                     },
                                     onToggleFavorite = { app.repository.getTrack(it)?.let(favorite) },
                                     onPageChange = { libraryPage = it },
-                                    onLibrarySettings = { pendingMoreSubPage = MoreSubPage.Settings; activeTab = RootTab.More },
+                                    onLibrarySettings = { pendingSetting = "library-sources"; pendingMoreSubPage = MoreSubPage.Settings; activeTab = RootTab.More },
                                     onToggleDownload = { app.repository.toggleDownload(it) },
                                     pendingRoute = pendingLibraryRoute,
                                     pendingOrigin = previousTab[0].takeUnless { it == RootTab.Library },
@@ -987,7 +1030,8 @@ fun TrackFerryRoot(
                                     onUpdateSimulation = { app.repository.updateSimulation(it) },
                                     localPlayerMode = currentMe.isLocalPlayer,
                                     pendingSubPage = pendingMoreSubPage,
-                                    onConsumePendingSubPage = { pendingMoreSubPage = null },
+                                    pendingSetting = pendingSetting,
+                                    onConsumePendingSubPage = { pendingMoreSubPage = null; pendingSetting = null },
                                     needsAttention = voice.needsAttention,
                                     linkXiaomi = linkXiaomi,
                                     flowPick = flowPick,
@@ -1049,72 +1093,69 @@ fun TrackFerryRoot(
                             )
                         }
 
-                        if (batch != null) {
-                            val rise = remember(batch) { Animatable(if (android.animation.ValueAnimator.areAnimatorsEnabled()) 0f else 1f) }
-                            LaunchedEffect(batch) { rise.animateTo(1f, tween(500, easing = FastOutSlowInEasing)) }
-                            Box(Modifier.padding(bottom = DesignTokens.Layout.nowBarBottomOffsetDp).graphicsLayer {
-                                translationY = size.height * (1f - rise.value)
-                                alpha = rise.value
-                            }) {
-                                BatchActionBar(batch)
-                            }
-                        } else AnimatedVisibility(
-                            visible = activeTab != RootTab.Home && currentTrack != null,
-                            enter = fadeIn(tween(220)) + slideInVertically(
-                                animationSpec = spring(dampingRatio = 0.86f, stiffness = 420f),
-                            ) { it / 2 },
-                            exit = fadeOut(tween(170)) + slideOutVertically(
-                                animationSpec = tween(180, easing = FastOutSlowInEasing),
-                            ) { it / 2 },
-                            modifier = Modifier.align(Alignment.BottomCenter),
-                        ) {
-                            if (currentTrack != null) {
-                                val nowBarBottom = lerp(
-                                    DesignTokens.Layout.nowBarBottomOffsetDp,
-                                    DesignTokens.Layout.trackCoverRadiusDp - DesignTokens.Layout.dockCapsulePaddingDp / 2,
-                                    safeFold,
-                                )
-                                val nowBarHorizInset = lerp(
-                                    DesignTokens.Layout.dockCapsulePaddingDp * 0,
-                                    DesignTokens.Layout.trackCoverSizeDp + DesignTokens.Layout.playerCoverRadiusDp,
-                                    safeFold,
-                                )
-                                MiniNowBar(
-                                    playback = playback,
-                                    activeOutput = activeOutput,
-                                    visible = isForeground && !mvOpen && !covered,
-                                    folded = dockFolded,
-                                    foldProgress = safeFold,
-                                    modifier = Modifier.padding(
-                                        start = nowBarHorizInset,
-                                        end = nowBarHorizInset,
-                                        bottom = nowBarBottom,
-                                    ),
-                                    onExpandToHome = {
-                                        app.haptics.lightTick()
-                                        dockSmall = false
-                                        activeTab = RootTab.Home
-                                    },
-                                    canSwitch = outputs.any { it.id != playback.outputTargetId && (it.kind == OutputKind.Local || it.isOnline) } &&
-                                        playback.canMoveFrom(activeOutput, liveSnapshot, serverConfig.isSandboxMode),
-                                    onOpenOutput = if (listen) openPlaybackSheet else openOutputSwitchSheet,
-                                    onPrev = {
-                                        app.haptics.lightTick()
-                                        app.playbackController.prevTrack()
-                                    },
-                                    onTogglePlayPause = {
-                                        app.haptics.mediumClick()
-                                        app.playbackController.togglePlayPause()
-                                    },
-                                    onNext = {
-                                        app.haptics.lightTick()
-                                        app.playbackController.nextTrack()
-                                    },
-                                )
+                        // 两条共用落点，切换时不从底栏下重新滑上来。
+                        androidx.compose.animation.Crossfade(batch, animationSpec = tween(160), label = "BatchBar") { selection ->
+                            if (selection != null) {
+                                Box(Modifier.padding(bottom = DesignTokens.Layout.nowBarBottomOffsetDp)) {
+                                    BatchActionBar(selection)
+                                }
+                            } else AnimatedVisibility(
+                                visible = activeTab != RootTab.Home && currentTrack != null,
+                                enter = fadeIn(tween(220)),
+                                exit = fadeOut(tween(170)),
+                                modifier = Modifier.align(Alignment.BottomCenter),
+                            ) {
+                                if (currentTrack != null) {
+                                    val nowBarBottom = lerp(
+                                        DesignTokens.Layout.nowBarBottomOffsetDp,
+                                        DesignTokens.Layout.trackCoverRadiusDp - DesignTokens.Layout.dockCapsulePaddingDp / 2,
+                                        safeFold,
+                                    )
+                                    val nowBarHorizInset = lerp(
+                                        DesignTokens.Layout.dockCapsulePaddingDp * 0,
+                                        DesignTokens.Layout.trackCoverSizeDp + DesignTokens.Layout.playerCoverRadiusDp,
+                                        safeFold,
+                                    )
+                                    MiniNowBar(
+                                        playback = playback,
+                                        activeOutput = activeOutput,
+                                        visible = batch == null && isForeground && !mvOpen && !covered,
+                                        showArtwork = activeTab != RootTab.Home,
+                                        folded = dockFolded,
+                                        foldProgress = safeFold,
+                                        modifier = Modifier.padding(
+                                            start = nowBarHorizInset,
+                                            end = nowBarHorizInset,
+                                            bottom = nowBarBottom,
+                                        ),
+                                        onExpandToHome = {
+                                            app.haptics.lightTick()
+                                            if (activeTab != RootTab.Home) expandedFrom = activeTab
+                                            dockSmall = false
+                                            activeTab = RootTab.Home
+                                        },
+                                        canSwitch = outputs.any { it.id != playback.outputTargetId && (it.kind == OutputKind.Local || it.isOnline) } &&
+                                            playback.canMoveFrom(activeOutput, liveSnapshot, serverConfig.isSandboxMode),
+                                        onOpenOutput = if (listen) openPlaybackSheet else openOutputSwitchSheet,
+                                        onPrev = {
+                                            app.haptics.lightTick()
+                                            app.playbackController.prevTrack()
+                                        },
+                                        onTogglePlayPause = {
+                                            app.haptics.mediumClick()
+                                            app.playbackController.togglePlayPause()
+                                        },
+                                        onNext = {
+                                            app.haptics.lightTick()
+                                            app.playbackController.nextTrack()
+                                        },
+                                    )
+                                }
                             }
                         }
                     }
                 }
+                CoverOverlay(flight)
                 }
 
                 // 真多级弹窗栈：最顶层永远只渲染唯一一个 GlassBottomSheet，绝不出现双层叠糊
@@ -1123,11 +1164,11 @@ fun TrackFerryRoot(
                 val sheetTitle = when (displayRoute) {
                     is SheetRoute.Experience -> "使用模式"
                     is SheetRoute.PlaybackMembers -> "成员播放权限"
-                    is SheetRoute.PlayerSettings -> "播放设置"
-                    is SheetRoute.Sound -> "音质与音效"
+                    SheetRoute.PlayerSettings, SheetRoute.Preload -> "播放设置"
+                    is SheetRoute.Sound -> "音质"
                     is SheetRoute.Sleep -> "睡眠定时"
-                    is SheetRoute.Account -> "我的账号"
-                    is SheetRoute.Downloads -> "我的下载"
+                    SheetRoute.Account, SheetRoute.Sessions -> "我的账号"
+                    is SheetRoute.Downloads -> "本机下载与缓存"
                     is SheetRoute.Queue -> "播放列表"
                     is SheetRoute.Eq -> "均衡器"
                     is SheetRoute.Quality -> "换个版本"
@@ -1138,7 +1179,7 @@ fun TrackFerryRoot(
                     is SheetRoute.HideVoiceHint -> "关闭语音提示"
                     is SheetRoute.History -> if (listen) "最近播放" else "点歌记录"
                     is SheetRoute.TrackMenu -> displayRoute.track.title
-                    is SheetRoute.AddToPlaylist -> displayRoute.write.title ?: "把《${displayRoute.track.title}》加入"
+                    is SheetRoute.AddToPlaylist -> "把《${displayRoute.track.title}》加入"
                     is SheetRoute.CreatePlaylist -> createPlaylistTitle(library.playlistSources)
                     is SheetRoute.RecordDetail -> "这条点歌"
                     null -> ""
@@ -1178,10 +1219,8 @@ fun TrackFerryRoot(
                     onDismiss = { if (listen || displayRoute == SheetRoute.PlaybackMembers) popSheet() else clearSheets() },
                     headerAction = sheetHeaderAction,
                     showBack = sheetStack.size > 1,
-                    bodyPadding = when (displayRoute) {
-                        SheetRoute.Queue, SheetRoute.Output, SheetRoute.SwitchOutput -> DesignTokens.Layout.spaceLgDp
-                        else -> DesignTokens.Layout.gutterDp
-                    },
+                    insetRows = displayRoute == SheetRoute.Queue || displayRoute == SheetRoute.Output ||
+                        displayRoute == SheetRoute.SwitchOutput,
                     onBack = {
                         app.haptics.lightTick()
                         popSheet()
@@ -1206,6 +1245,7 @@ fun TrackFerryRoot(
                                     locked = { editingMembers = it },
                                 )
                                 SheetRoute.PlayerSettings, SheetRoute.Sound, SheetRoute.Sleep, SheetRoute.Account,
+                                SheetRoute.Preload, SheetRoute.Sessions,
                                 SheetRoute.Downloads -> PlayerPanel(app, route, ::pushSheet, ::popSheet)
                                 is SheetRoute.Queue -> QueueSheetContent(
                                     resetKey = route,
@@ -1497,7 +1537,7 @@ fun TrackFerryRoot(
                                         onCompleted = { targetName ->
                                             clearSheets()
                                             // 失败，或带着“放回”的提示，都不盖掉
-                                            if (app.playbackStore.state.value.notice.let { it == null || !it.failed && it.action == null }) {
+                                            if (app.playbackStore.state.value.notice.let { it == null || !it.failed && it.action == null && it.playlist == null }) {
                                                 app.playbackStore.showSuccess("已切换至 $targetName")
                                             }
                                         },
@@ -1525,10 +1565,9 @@ fun TrackFerryRoot(
                                         app.haptics.lightTick()
                                         pushSheet(SheetRoute.CreatePlaylist(pendingTrack = route.track))
                                     },
-                                    onCompleted = { msg ->
+                                    onCompleted = {
                                         app.haptics.lightTick()
                                         clearSheets()
-                                        app.playbackStore.showSuccess(msg)
                                     },
                                 )
 
@@ -1609,8 +1648,19 @@ fun TrackFerryRoot(
                 )
 
                 // 与抽屉同层，按实际测得的底栏高度避开导航、迷你播放器或多选条。
-                playback.notice?.let { notice ->
+                playback.notice?.takeIf { it.playlist?.current?.invoke() != false }?.let { notice ->
                     BottomNotice(
+                        onOpenPlaylist = { id ->
+                            clearSheets()
+                            pendingLibraryRoute = LibraryRoute.PlaylistDetail(id)
+                            activeTab = RootTab.Library
+                        },
+                        onProgress = if (listen || !currentMe.canSettings) null else ({
+                            clearSheets()
+                            pendingSetting = "acquire"
+                            pendingMoreSubPage = MoreSubPage.Settings
+                            activeTab = RootTab.More
+                        }),
                         notice = notice,
                         onDismiss = { app.playbackStore.dismissNotice(notice) },
                         modifier = Modifier.align(Alignment.BottomCenter).zIndex(20f)
@@ -2100,7 +2150,9 @@ internal fun MiniNowBar(
     foldProgress: Float = 0f,
     modifier: Modifier = Modifier,
     visible: Boolean = true,
+    showArtwork: Boolean = true,
 ) {
+    val flight = LocalCoverMotion.current
     val palette = LocalPalette.current
     val track = playback.currentTrack ?: return
     val isWaiting = playback.isBuffering
@@ -2138,10 +2190,11 @@ internal fun MiniNowBar(
     val safeFold = foldProgress.coerceIn(0f, 1f)
     val barHeight = lerp(DesignTokens.Layout.nowBarHeightDp, DesignTokens.Layout.trackCoverSizeDp, safeFold)
         .coerceAtLeast(DesignTokens.Layout.trackCoverSizeDp)
-    val coverSize = lerp(DesignTokens.Layout.nowBarCoverSizeDp, DesignTokens.Layout.sheetHandleWidthDp - DesignTokens.Layout.dockCapsulePaddingDp / 2, safeFold)
-        .coerceAtLeast(DesignTokens.Layout.gutterDp)
-    val coverRadius = lerp(DesignTokens.Layout.nowBarCoverRadiusDp, DesignTokens.Layout.gutterDp, safeFold)
-        .coerceAtLeast(DesignTokens.Layout.dockCapsulePaddingDp)
+    val layout = DesignTokens.Layout
+    val coverSize = lerp(layout.nowBarCoverSizeDp, layout.nowBarCoverSizeDp - layout.spaceXsDp, safeFold)
+    // 从半径占边长的比例取轮廓，收到底时按实际像素宽度内切。
+    val corner = androidx.compose.ui.util.lerp(layout.nowBarCoverRadiusDp.value / layout.nowBarCoverSizeDp.value, 0.5f, safeFold)
+    val coverShape = RoundedCornerShape(with(LocalDensity.current) { coverSize.roundToPx() * corner })
 
     NowBarSurface(
         modifier = modifier
@@ -2163,13 +2216,14 @@ internal fun MiniNowBar(
                             start = drag.px
                             drag.move(start)
                         },
-                        onDragCancel = drag::release,
+                        onDragCancel = { drag.release(); flight?.cancelPreview() },
                         onDragEnd = {
                             drag.release()
                             when {
                                 horizontal == true && total.x >= skipDistance -> latestPrev()
                                 horizontal == true && canSkip && total.x <= -skipDistance -> latestNext()
                                 horizontal == false && total.y <= -expandDistance -> latestExpand()
+                                else -> flight?.cancelPreview()
                             }
                         },
                     ) { change, amount ->
@@ -2178,10 +2232,13 @@ internal fun MiniNowBar(
                         if (horizontal == true) {
                             change.consume()
                             drag.move((start + total.x * 0.72f).coerceIn(if (canSkip) -limit else 0f, limit))
+                        } else if (horizontal == false) {
+                            flight?.preview(-total.y / size.height)
                         }
                     }
                 } finally {
                     drag.release()
+                    flight?.cancelPreview()
                 }
             }
             .graphicsLayer { translationX = drag.px }
@@ -2214,12 +2271,8 @@ internal fun MiniNowBar(
                     ),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                CoverArtwork(
-                    artwork = track.artwork,
-                    size = coverSize,
-                    cornerRadius = coverRadius,
-                    coverUrl = track.coverUrl,
-                )
+                if (showArtwork) PlayingArtwork(track.artwork, coverSize, coverShape, false, track.coverUrl, CoverPlace.Bar)
+                else Spacer(Modifier.size(coverSize))
                 Spacer(Modifier.width(DesignTokens.Layout.playerCoverRadiusDp))
                 // 收起后两行也要放得下。用同一上限，避免滑动折叠时字号跟着每帧变。
                 val type = DesignTokens.TypeSize
@@ -2291,8 +2344,8 @@ internal fun MiniNowBar(
                             )
                         }
                     } else {
-                        TfVectorIcon(
-                            icon = if (playback.isPlaying) TfIcon.Pause else TfIcon.Play,
+                        TransportIcon(
+                            playing = playback.isPlaying,
                             tint = palette.inkBright,
                             size = DesignTokens.Layout.gutterDp + DesignTokens.Layout.dockCapsulePaddingDp / 2,
                         )

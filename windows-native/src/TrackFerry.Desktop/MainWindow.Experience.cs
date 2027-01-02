@@ -30,18 +30,20 @@ public sealed partial class MainWindow
         FloatingPlayerCapsule.Visibility = Visibility.Visible;
         if (!changed && ContentFrame.Content != null)
         {
-            if (ContentFrame.Content is ConsoleHubPage hub) hub.RefreshModeChoice();
+            if (ContentFrame.Content is ConsoleHubPage hub) hub.RefreshAccess();
             return;
         }
-        _sleepTimerEndUtc = null;
+        _services.PlaybackStore.CancelSleep();
+        CloseSleepMenu();
         BarTimerLabel.Visibility = DeviceSwitchDrawer.Visibility = RightDrawerBorder.Visibility = Visibility.Collapsed;
         DeviceCardsPanel.Children.Clear();
         GlobalPlaylistSheet.Close();
+        DismissToast();
         GlobalCommentsDrawer.Close();
         _sourceLists = [];
         SidebarPlaylistsStack.Children.Clear();
-        RouteStatusLabel.Text = identity.IsLocalPlayer ? "最近播放 · 下载 · 设置" : "音箱 · 怎么说 · 流转 · 设置";
-        ToolTipService.SetToolTip(MoreNavigationButton, identity.IsLocalPlayer ? "播放和账号设置" : "管理音箱、怎么说、流转与完整服务端设置");
+        RouteStatusLabel.Text = identity.IsLocalPlayer ? "最近播放 · 下载 · 设置" : _services.CanSettings ? "音箱 · 怎么说 · 流转 · 设置" : "怎么说 · 传声 · 设置";
+        ToolTipService.SetToolTip(MoreNavigationButton, identity.IsLocalPlayer ? "播放设置与我的账号" : "更多功能与设置");
         ToolTipService.SetToolTip(OutputTargetChip, identity.IsLocalPlayer ? "查看播放来源" : "一键切换或推送到本机 / 小爱音箱 / 电视");
         ToolTipService.SetToolTip(BarAddToPlaylistBtn, identity.IsLocalPlayer ? "加入歌单" : "加入歌单（在线曲目将自动先下载转存入库）");
         OutputTargetChipLabel.MaxWidth = identity.IsLocalPlayer ? 134 : double.PositiveInfinity;
@@ -127,7 +129,7 @@ public sealed partial class MainWindow
             IReadOnlyList<TrackItem> tracks = _services.ActiveRepository is CoreMusicRepository core
                 ? await core.GetRandomLibraryTracksAsync()
                 : (await _services.ActiveRepository.GetLibraryTracksAsync()).OrderBy(_ => Random.Shared.Next()).ToList();
-            if (tracks.Count > 0) await store.PlayQueueAsync(tracks, 0, shuffled: true);
+            if (tracks.Count > 0) await store.PlayQueueAsync(tracks, shuffled: true);
             else ShowToast("曲库里还没有歌");
         }
         catch (Exception ex)

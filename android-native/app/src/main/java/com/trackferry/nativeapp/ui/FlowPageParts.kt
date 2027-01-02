@@ -101,6 +101,7 @@ internal fun FlowHead(record: FlowRecord?, phase: String, listening: List<String
                 return@FlowRow
             }
             Line(phase, palette.stone, bold = true)
+            DiagnosisLink(record.diagnosis, record.deviceId, record.runId)
             if (!record.hasSong) return@FlowRow
             val song = listOf(record.songTitle, record.artist).filter { it.isNotBlank() }.joinToString("　")
             if (said && song.isNotBlank()) Line(song, palette.ink2)
@@ -329,6 +330,7 @@ private fun FlowAsked(record: FlowRecord) {
 
 @Composable
 private fun FlowRun(record: FlowRecord) {
+    if (record.diagnosis != null) return DiagnosisLink(record.diagnosis, record.deviceId, record.runId)
     val palette = LocalPalette.current
     val layout = DesignTokens.Layout
     val landed = record.landedAfterMs
@@ -437,7 +439,7 @@ private fun FlowSongActions(record: FlowRecord) {
         if (playing.waiting != null) PlaybackSpinner() else PwaButton("播放", icon = TfIcon.Play, small = true, onClick = {
             playing.play(id, id) { app.playbackController.playTrack(track) }
         })
-        outputs.firstOrNull { it.id == playback.outputTargetId }?.let { OutputPillBadge(it, actions.openOutputSheet) }
+        outputs.firstOrNull { it.id == playback.outputTargetId }?.let { OutputPillBadge(it, actions.openOutputSheet, height = controlHeight) }
         PwaButton(if (favorite) "取消收藏" else "收藏", icon = if (favorite) TfIcon.HeartFilled else TfIcon.HeartOutline,
             small = true, onClick = { actions.toggleFavorite(track.copy(isFavorite = favorite)) })
         PwaButton("加入歌单", small = true, onClick = { actions.openAddToPlaylist(track) })

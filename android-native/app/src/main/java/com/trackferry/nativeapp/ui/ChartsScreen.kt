@@ -454,7 +454,8 @@ fun ChartsScreen(
                                         savedNotice = null
                                         boardError = null
                                     },
-                                verticalAlignment = Alignment.CenterVertically,
+                                // 垂直留白为奇数像素时，把余下的一像素留在下方。
+                                verticalAlignment = Alignment.Vertical { size, space -> (space - size) / 2 },
                                 horizontalArrangement = Arrangement.Center,
                             ) {
                                 Image(
@@ -532,6 +533,7 @@ fun ChartsScreen(
                 // 4. 主操作按钮行 `.bd-acts`，沿用曲库的播放和次要操作。
                 val deadCount = remember(activeBoard) { activeBoard.items.count { !it.why.isNullOrBlank() } }
                 FlowRow(
+                    itemVerticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(DesignTokens.Layout.spaceMdDp),
                     verticalArrangement = Arrangement.spacedBy(DesignTokens.Layout.spaceMdDp),
@@ -549,7 +551,7 @@ fun ChartsScreen(
                         small = true,
                         onClick = {
                             if (playableTracks.isNotEmpty()) {
-                                app?.playbackController?.playQueue(playableTracks, 0) ?: onPlayTrack(playableTracks.first())
+                                app?.playbackController?.playQueue(playableTracks) ?: onPlayTrack(playableTracks.first())
                             }
                         },
                     )
@@ -559,14 +561,12 @@ fun ChartsScreen(
                         text = "按名次",
                         kind = PwaBtnKind.Quiet,
                         small = true,
-                        minHeight = DesignTokens.Layout.nowBarCoverSizeDp,
                         onClick = { app?.playbackController?.playInOrder(playableTracks) },
                     )
 
                     if (!onlyLibrary) {
                         AcquireAll(
                             playableVisible.filter { it.state == "online" && it.why.isNullOrBlank() }.map { it.track },
-                            minHeight = DesignTokens.Layout.nowBarCoverSizeDp,
                         )
                     }
 
@@ -1108,7 +1108,8 @@ private fun ChartTabs(boards: List<ChartBoard>, hits: List<Int>, selectedIdx: In
         val style = tabStyle(scale)
         val sidePad = with(density) { (base * scale * 0.42f).toDp() }
         Row(
-            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            // 标签随字号收放，首个字仍和下方正文对齐。
+            modifier = Modifier.offset(x = out - sidePad).horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(gap),
         ) {
             boards.forEachIndexed { idx, board ->
@@ -1140,12 +1141,7 @@ private fun ChartTabs(boards: List<ChartBoard>, hits: List<Int>, selectedIdx: In
                                 cornerRadius = CornerRadius(h / 2),
                             )
                         }
-                        .padding(
-                            start = sidePad,
-                            end = sidePad,
-                            top = DesignTokens.Layout.folderChipPadDp,
-                            bottom = DesignTokens.Layout.folderPillRadiusDp,
-                        ),
+                        .padding(horizontal = sidePad, vertical = DesignTokens.Layout.spaceMdDp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(DesignTokens.Layout.spaceMdDp),
                 ) {

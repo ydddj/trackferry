@@ -1,4 +1,4 @@
-import type { AcquireTask, WriteTarget } from '../api';
+import type { AcquireTask } from '../api';
 
 type TaskResult = Pick<AcquireTask, 'status' | 'track_id' | 'saved_path' | 'message' | 'want_favorites' | 'want_playlists'>;
 
@@ -54,20 +54,9 @@ export function acquireResult(t: TaskResult, retryHere = false) {
     const check = indexed ? '确认目标曲库有这首歌，并检查写入权限' : '确认转存目录在目标曲库的扫描范围内';
     message = (syncReason(t, reason, indexed) || meta.label) + '。请先' + check;
     if (t.status === 'failed') {
-      const where = retryHere ? '' : '在网页「设置 → 转存与热评 → 下载转存」打开原任务，';
+      const where = retryHere ? '' : '在网页「设置 → 找歌 → 转存」打开原任务，';
       message += (indexed ? '。' : '。入库后，') + where + '点「重试这首」';
     }
   }
   return { ...meta, outcome, message, summary };
-}
-
-/** 自动扫描关闭时，已写入的歌与排队转存的歌分开说。多处写入不能把同一首歌重复计数。 */
-export function manualPlaylistMessage(name: string, targets: WriteTarget[]) {
-  const one = targets.length === 1 ? targets[0] : undefined;
-  const results = [
-    one?.added ? `新增 ${one.added} 首` : targets.some((t) => t.status === 'changed') ? '部分已加入' : '',
-    one?.unchanged ? `${one.unchanged} 首已在歌单中` : '',
-    one?.queued ? `${one.queued} 首已排队转存` : '已排队转存',
-  ];
-  return results.filter(Boolean).join('，') + `。自动扫描已关闭，转存的歌请在曲库扫到后手动加入「${name}」`;
 }

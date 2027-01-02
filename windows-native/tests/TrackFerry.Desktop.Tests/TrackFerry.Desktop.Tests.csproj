@@ -15,6 +15,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\TrackFerry.CoreBridge\TrackFerry.CoreBridge.csproj" />
+    <Compile Include="..\..\src\TrackFerry.Desktop\Pages\FolderPickerPath.cs" Link="Pages\FolderPickerPath.cs" />
     <Compile Include="..\..\src\TrackFerry.Desktop\ViewModels\LibraryViewModel.cs" Link="ViewModels\LibraryViewModel.cs" />
     <Compile Include="..\..\src\TrackFerry.Desktop\ViewModels\FolderTreeIndex.cs" Link="ViewModels\FolderTreeIndex.cs" />
     <Compile Include="..\..\src\TrackFerry.Desktop\Controls\VirtualRows.cs" Link="Controls\VirtualRows.cs" />
@@ -27,5 +28,7 @@
     <Compile Include="..\..\src\TrackFerry.Desktop\Controls\AuroraPixels.cs" Link="Controls\AuroraPixels.cs" />
     <Compile Include="..\..\src\TrackFerry.Desktop\Services\WindowMaterial.cs" Link="Services\WindowMaterial.cs" />
     <Compile Include="..\..\src\TrackFerry.Desktop\Services\StageStyles.cs" Link="Services\StageStyles.cs" />
+    <Compile Include="..\..\src\TrackFerry.Desktop\Services\SettingsAccess.cs" Link="Services\SettingsAccess.cs" />
+    <Compile Include="..\..\src\TrackFerry.Desktop\Services\SettingsCatalog.cs" Link="Services\SettingsCatalog.cs" />
   </ItemGroup>
 </Project>

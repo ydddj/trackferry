@@ -439,8 +439,6 @@ func (j *Jellyfin) row(it item) library.Row {
 	switch {
 	case it.ID == "" || strings.TrimSpace(it.Name) == "":
 		return library.Row{GUID: it.ID, FilePath: it.Path, Skip: "broken", Name: name}
-	case strings.Contains(strings.ToLower(codec), "dts"):
-		return library.Row{GUID: it.ID, FilePath: it.Path, Skip: "dts", Name: name}
 	case f == "":
 		return library.Row{GUID: it.ID, FilePath: it.Path, Skip: "format", Name: name}
 	}
@@ -486,6 +484,9 @@ func (j *Jellyfin) stream(ctx context.Context, path string, q url.Values, rng st
 		return nil, err
 	}
 	resp, err := j.request(ctx, a, http.MethodGet, path, q, nil, rng)
+	if err != nil && ctx.Err() == context.Canceled {
+		return nil, ctx.Err() // a stopped song says nothing about the server
+	}
 	j.note(err)
 	if err != nil {
 		return nil, err

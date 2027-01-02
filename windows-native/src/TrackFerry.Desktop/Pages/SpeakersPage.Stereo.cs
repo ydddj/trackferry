@@ -191,6 +191,7 @@ public sealed partial class SpeakersPage
             Child = new TextBlock
             {
                 Text = pair.Verified ? $"已启用 · {shortRoute}" : "待实测确认",
+                VerticalAlignment = VerticalAlignment.Center,
                 FontSize = 11.5,
                 FontWeight = FontWeights.Medium,
                 Foreground = new SolidColorBrush(statusColor)
@@ -382,7 +383,7 @@ public sealed partial class SpeakersPage
 
         if (!ready)
         {
-            ShowError("尚未配置取歌地址：请先在「设置 → 取歌地址」确认局域网地址后再试听。");
+            ShowError("尚未配置取歌地址：请先在「设置 → 小爱音箱 → 音箱取歌地址」确认局域网地址后再试听。");
         }
         rootStack.Children.Add(errorBanner);
 
@@ -720,7 +721,7 @@ public sealed partial class SpeakersPage
 
                 var meta = new StackPanel { Spacing = 4 };
                 var titleLine = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-                titleLine.Children.Add(new TextBlock { Text = spec.Title, FontSize = 14.5, FontWeight = FontWeights.SemiBold, Foreground = new SolidColorBrush(palette.Ink) });
+                titleLine.Children.Add(new TextBlock { Text = spec.Title, VerticalAlignment = VerticalAlignment.Center, FontSize = 14.5, FontWeight = FontWeights.SemiBold, Foreground = new SolidColorBrush(palette.Ink) });
                 if (!string.IsNullOrWhiteSpace(spec.Badge))
                 {
                     titleLine.Children.Add(new Border
@@ -816,7 +817,9 @@ public sealed partial class SpeakersPage
                     }
                     resultBox.Children.Add(statusRow);
 
-                    if (!string.IsNullOrWhiteSpace(run.Detail))
+                    if (run.Diagnosis is { } d)
+                        resultBox.Children.Add(new Expander { Header = $"查看诊断 · {d.Code}", Content = DiagnosisPanel.Body(d) });
+                    else if (!string.IsNullOrWhiteSpace(run.Detail))
                     {
                         resultBox.Children.Add(new TextBlock
                         {
@@ -826,7 +829,7 @@ public sealed partial class SpeakersPage
                             TextWrapping = TextWrapping.Wrap
                         });
                     }
-                    if (run.Steps.Count > 0)
+                    if (run.Diagnosis == null && run.Steps.Count > 0)
                     {
                         resultBox.Children.Add(new TextBlock
                         {

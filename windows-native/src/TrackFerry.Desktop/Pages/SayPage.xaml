@@ -47,7 +47,7 @@
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
                         <TextBlock Text="小爱同学，" FontSize="14.5" FontWeight="SemiBold" Foreground="{ThemeResource TfInk2Brush}" VerticalAlignment="Center" />
-                        <TextBox x:Name="ExplainInputBox" Grid.Column="1" PlaceholderText="例如：播放林渡舟的夜渡潮声、换一首、今天天气怎么样" KeyDown="OnExplainKeyDown" CornerRadius="12" />
+                        <TextBox x:Name="ExplainInputBox" Grid.Column="1" PlaceholderText="例如：播放林渡舟的夜渡潮声、换一首、今天天气怎么样" KeyDown="OnExplainKeyDown" />
                         <Button Style="{StaticResource TfPrimaryButtonStyle}" Grid.Column="2" Content="解析" Click="OnExplainClick" />
                     </Grid>
 
@@ -131,7 +131,7 @@
                                     <TextBlock Text="3. 交给小爱" FontSize="13.5" FontWeight="SemiBold" Foreground="{ThemeResource TfInkBrush}" VerticalAlignment="Center" />
                                     <Image x:Name="WhereXiaomiImg" Width="16" Height="16" />
                                 </StackPanel>
-                                <TextBlock Text="都没找到，或属于新闻、天气、闹钟、相声、白噪音等非音乐请求，原样交给小爱。" FontSize="12" Foreground="{ThemeResource TfInk2Brush}" TextWrapping="Wrap" />
+                                <TextBlock x:Name="WhereNonMusicText" Text="点歌时含有生效的放行词，或没有找到歌，就交给小爱。" FontSize="12" Foreground="{ThemeResource TfInk2Brush}" TextWrapping="Wrap" />
                             </StackPanel>
                         </StackPanel>
                     </StackPanel>

@@ -45,6 +45,13 @@ public sealed partial class AlbumDetailPage : Page
         using (_services.MainWindow?.BeginLoading("正在读取专辑…"))
         {
             _album = e.Parameter as AlbumItem ?? await _services.ActiveRepository.GetAlbumAsync(albumId);
+            if (_album is not null)
+            {
+                AlbumTitleText.Text = _album.Title;
+                AlbumArtistText.Text = _album.ArtistName;
+                AlbumDescText.Text = _album.Description;
+                AlbumCoverImage.Source = BrandAssets.CoverFor(_album.CoverUri, _album.Title);
+            }
             if (_services.ActiveRepository is CoreMusicRepository repository)
             {
                 var detail = await repository.GetAlbumDetailAsync(albumId);
@@ -64,11 +71,7 @@ public sealed partial class AlbumDetailPage : Page
         if (_album is not null)
         {
             AlbumMetaTag.Text = $"{_album.Genre} · {_album.Year} · {_tracks.Count} 首";
-            AlbumTitleText.Text = _album.Title;
-            AlbumArtistText.Text = _album.ArtistName;
-            AlbumDescText.Text = _album.Description;
             AboutView.Show(_about, _services.ThemeManager.CurrentPalette);
-            AlbumCoverImage.Source = BrandAssets.CoverFor(_album.CoverUri, _album.Title);
         }
 
         if (HasResume)
@@ -79,7 +82,7 @@ public sealed partial class AlbumDetailPage : Page
             PlayAlbumText.Text = "继续播放";
         }
 
-        AlbumTrackTable.BindTracks(_tracks, _rememberProgress ? _albumPlaylistId : null, _ordered);
+        AlbumTrackTable.BindTracks(_tracks, _rememberProgress ? _albumPlaylistId : null, _ordered, albumTrackNumbers: true);
     }
 
     private bool HasResume => _rememberProgress && _resumeIndex >= 0 && _resumeIndex < _tracks.Count && (_resumeIndex > 0 || _resumePosition > TimeSpan.Zero);
@@ -96,7 +99,7 @@ public sealed partial class AlbumDetailPage : Page
     private async void OnPlayFromStartClick(object sender, RoutedEventArgs e)
     {
         if (_tracks.Count > 0)
-            await _services.PlaybackStore.PlayQueueAsync(_tracks, 0, _rememberProgress ? _albumPlaylistId : null, ordered: _ordered);
+            await _services.PlaybackStore.PlayQueueAsync(_tracks, -1, _rememberProgress ? _albumPlaylistId : null, ordered: _ordered);
     }
 
     private async void OnPushAlbumClick(object sender, RoutedEventArgs e)
@@ -112,7 +115,7 @@ public sealed partial class AlbumDetailPage : Page
                 if (_tracks.Count > 0)
                 {
                     var hasResume = HasResume;
-                    var startIndex = hasResume ? _resumeIndex : 0;
+                    var startIndex = hasResume ? _resumeIndex : -1;
                     TimeSpan? startPos = hasResume ? _resumePosition : null;
                     var ok = await _services.PlaybackStore.PushQueueToTargetAsync(
                         t, _tracks, startIndex, _album?.Title, _rememberProgress ? _albumPlaylistId : null, startPos, ordered: _ordered);

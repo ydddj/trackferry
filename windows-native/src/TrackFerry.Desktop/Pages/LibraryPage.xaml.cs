@@ -35,6 +35,7 @@ public sealed partial class LibraryPage : Page
     {
         InitializeComponent();
         LibraryFish.Source = BrandAssets.FishMark();
+        Motion.FadeVisibility(FolderPickAllBtn, FolderAddBtn);
         FeaturedAlbumWall.AlbumClicked += (_, album) => Frame.Navigate(typeof(AlbumDetailPage), album);
         Loaded += (_, _) =>
         {
@@ -600,7 +601,8 @@ public sealed partial class LibraryPage : Page
                     var store = _services.PlaybackStore;
                     var ok = await store.PlayLibraryAsync(core, pending.Token, start: t, hint: first + idx,
                         catalogByName: _allSongsSort == "name", onlineCatalog: _onlineCatalog);
-                    if (!ok && !pending.IsCancellationRequested) _services.MainWindow?.ShowToast(store.StatusBanner);
+                    if (!ok && !pending.IsCancellationRequested && !store.ShowingOfflineHint)
+                        _services.MainWindow?.ShowToast(store.StatusBanner);
                 }
                 finally { if (_catalogPlay == pending) _catalogPlay = null; }
             };
@@ -656,7 +658,7 @@ public sealed partial class LibraryPage : Page
 
     private async void OnAllSongsPlayClick(object sender, RoutedEventArgs e)
     {
-        if (_allSongsItems.Count > 0) await _services.PlaybackStore.PlayQueueAsync(_allSongsItems, 0);
+        if (_allSongsItems.Count > 0) await _services.PlaybackStore.PlayQueueAsync(_allSongsItems);
     }
 
     private void OnWallRedrawClick(object sender, RoutedEventArgs e)
@@ -730,7 +732,7 @@ public sealed partial class LibraryPage : Page
     {
         if (_wallRandomPicks.Count > 0)
         {
-            await _services.PlaybackStore.PlayQueueAsync(_wallRandomPicks, 0);
+            await _services.PlaybackStore.PlayQueueAsync(_wallRandomPicks);
         }
     }
 
@@ -741,7 +743,7 @@ public sealed partial class LibraryPage : Page
     {
         if (_wallFavTracks.Count > 0)
         {
-            await _services.PlaybackStore.PlayQueueAsync(await ReadFavoritesAsync(), 0);
+            await _services.PlaybackStore.PlayQueueAsync(await ReadFavoritesAsync());
         }
     }
 
@@ -826,6 +828,15 @@ public sealed partial class LibraryPage : Page
         }
     }
 
+    private void OnLibraryHeaderSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        var narrow = e.NewSize.Width < 650;
+        Grid.SetColumnSpan(HeadingGroup, narrow ? 2 : 1);
+        Grid.SetRow(LibraryActions, narrow ? 1 : 0);
+        Grid.SetColumn(LibraryActions, narrow ? 0 : 1);
+        Grid.SetColumnSpan(LibraryActions, narrow ? 2 : 1);
+    }
+
     private void OnFilterTextChanged(object sender, TextChangedEventArgs e) => TrackTable.SetFilter(LocalFilterBox.Text);
 
     private async void OnPlayAllClick(object sender, RoutedEventArgs e)
@@ -841,7 +852,7 @@ public sealed partial class LibraryPage : Page
             : await _services.ActiveRepository.GetLibraryTracksAsync();
         if (tracks.Count > 0)
         {
-            await _services.PlaybackStore.PlayQueueAsync(tracks, 0);
+            await _services.PlaybackStore.PlayQueueAsync(tracks);
         }
     }
 

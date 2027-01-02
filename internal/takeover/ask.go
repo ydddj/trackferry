@@ -16,6 +16,7 @@ import (
 // Ask plays what a sentence asks for, as if it had been said to the speaker. A bare name is a
 // song or an artist. Buttons and favourites are not asked for this way.
 func (d *Dispatcher) Ask(ctx context.Context, dev store.Device, text string) (store.TakeoverRun, error) {
+	ctx = PlaybackRequest(ctx)
 	in := intent.Parse(text)
 	if !in.Music() {
 		in = intent.Parse("播放" + text)
@@ -45,12 +46,11 @@ func (d *Dispatcher) Ask(ctx context.Context, dev store.Device, text string) (st
 		tr.Done(preparationNote(err))
 		return store.TakeoverRun{}, err
 	}
-	unlock := d.lockStart(dev.DeviceID)
-	defer unlock()
-	if err := ctx.Err(); err != nil {
-		tr.Done("有了更新的播放请求")
+	unlock, err := d.LockPlayback(ctx, dev.DeviceID, tr)
+	if err != nil {
 		return store.TakeoverRun{}, err
 	}
+	defer unlock()
 	d.Halt(dev.DeviceID)
 	d.Remember(dev.DeviceID, rt.Title, rt.Artist, rt.TrackID, onlineKey(rt))
 	req := Request{DeviceID: dev.DeviceID, Hardware: dev.Hardware, Kind: "push", Track: t, Trace: tr, Song: songOf(rt, t), PlaybackEvent: d.playbackEvents(dev.DeviceID, rt, rt.List)}
@@ -94,7 +94,7 @@ func (d *Dispatcher) goesOn(req *Request, rt *routing.Route, in intent.Intent, w
 				mode = d.savedMode(context.Background(), dev)
 			}
 			// 文件夹续播把断点移到了队首，顺序播放一次要在原目录末尾停下。
-			folder := in.Control == intent.ListFolder
+			folder := rt.Folder
 			useOrder := rt.Ordered || mode == ModeLoop || (folder && mode == ModeOrder)
 			if at := slices.Index(q.order, ids[0]); at >= 0 && useOrder {
 				q.ids, q.pos = slices.Clone(q.order), at

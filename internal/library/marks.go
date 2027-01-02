@@ -27,10 +27,15 @@ func (l *Library) setMarks(paths map[string]bool, combined bool) {
 	defer l.mu.Unlock()
 	l.marks = paths
 	l.combinedMarks = combined
+	l.idx = l.applyMarks(l.idx)
+}
+
+// 调用者持有 l.mu。换数组后，按索引指针匹配的随机排除结果已经失效。
+func (l *Library) copyForMarks() *index {
 	x := *l.idx
 	x.rows = slices.Clone(x.rows)
-	x.stored = maps.Clone(x.stored)
-	l.idx = x.mark(paths, combined)
+	l.randomCache.index = nil
+	return &x
 }
 
 // ListPath references of a different music root must never match by relative path.
@@ -129,25 +134,32 @@ func (l *Library) mark(path string, on bool) (int64, bool) {
 	} else {
 		delete(l.marks, path)
 	}
-	x := *l.idx
-	i, ok := x.listIndex(path)
+	i, ok := l.idx.listIndex(path)
 	if !ok {
 		return 0, false
 	}
+	x := l.copyForMarks()
 	was := x.rows[i].Favorite
-	x.rows = slices.Clone(x.rows)
 	x.stored = maps.Clone(x.stored)
 	x.markRow(i, x.marked(i, l.marks) || l.combinedMarks && x.originalMark(i, true))
-	l.idx = &x
+	l.idx = x
 	return x.rows[i].ID, x.rows[i].Favorite != was
 }
 
-// mark shows marks on the index's rows; with nil, the rows as saved come back.
-func (x *index) mark(paths map[string]bool, combined bool) *index {
+// 持有 l.mu。加载时先套用已知收藏，发布后还会刷新一次。
+// 只有已发布的红心确实要变时才复制数组，新索引直接写。
+func (l *Library) applyMarks(x *index) *index {
 	for i := range x.rows {
-		on := x.marked(i, paths)
-		if paths == nil || combined {
-			on = on || x.originalMark(i, combined)
+		on := x.marked(i, l.marks)
+		if l.marks == nil || l.combinedMarks {
+			on = on || x.originalMark(i, l.combinedMarks)
+		}
+		if on == x.rows[i].Favorite {
+			continue
+		}
+		if x == l.idx {
+			x = l.copyForMarks()
+			x.stored = maps.Clone(x.stored)
 		}
 		x.markRow(i, on)
 	}

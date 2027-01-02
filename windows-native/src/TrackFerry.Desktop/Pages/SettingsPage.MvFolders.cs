@@ -80,10 +80,10 @@ public sealed partial class SettingsPage
             _mvFolders = null;
             _mvFoldersNote = "";
             _mvFoldersError = "";
-            MvFoldersLibrary.Visibility = Visibility.Collapsed;
+            UpdateDirectory(mv: false);
             return;
         }
-        MvFoldersLibrary.Visibility = Visibility.Visible;
+        UpdateDirectory(mv: true);
         if (answer.State is not null)
         {
             _services.MvTracks.SetAdminSupported(true);
@@ -134,9 +134,8 @@ public sealed partial class SettingsPage
         var auto = state?.Auto ?? Array.Empty<MvFolderInfo>();
         var packaged = _lastSnap?.MusicFolders?.Packaged == true;
 
-        MvFolderStateText.Text = folders.Count > 0 ? $"{folders.Count} 个" : "";
-        MvFolderStateText.Foreground = new SolidColorBrush(
-            folders.Any(f => f.Error is "missing" or "denied") ? palette.Stone : palette.Ink2);
+        Status("mv", folders.Any(f => f.Error is "missing" or "denied") ? "目录不可用" :
+            folders.Count > 0 ? $"{folders.Count} 个" : "未添加");
         var denied = MvFolderRules.ReadNote(auto, "denied", packaged);
         MvFolderDeniedText.Text = denied;
         MvFolderDeniedText.Visibility = denied.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -169,8 +168,7 @@ public sealed partial class SettingsPage
                 var remove = new Button
                 {
                     Content = removing ? "正在移除…" : "移除",
-                    CornerRadius = new CornerRadius(10),
-                    Padding = new Thickness(12, 7, 12, 7),
+                    Padding = new Thickness(12, 3, 12, 3),
                     VerticalAlignment = VerticalAlignment.Center,
                     IsEnabled = !_mvFoldersBusy && state is not null,
                     Foreground = new SolidColorBrush(palette.Ink),
@@ -260,6 +258,7 @@ public sealed partial class SettingsPage
                 PlaceholderText = packaged ? "/vol2/1000/Live" : "/music-live",
                 IsSpellCheckEnabled = false,
             };
+            var picker = BindFolderPath(path, api);
             var error = FolderText("", 12, warn: true);
             var rows = new StackPanel { Spacing = 2 };
             var root = new StackPanel { Spacing = 10 };
@@ -277,11 +276,11 @@ public sealed partial class SettingsPage
             var busy = false;
 
             void Ready() => dialog.IsPrimaryButtonEnabled = !busy && path.Text.Trim().Length > 0;
-            void Busy(bool on)
+            void Busy(bool on, bool browsing = false)
             {
                 busy = on;
                 rows.IsHitTestVisible = !on;
-                path.IsEnabled = !on;
+                path.IsEnabled = !on || browsing;
                 Ready();
             }
             void Choice(string label, string dir)
@@ -293,17 +292,15 @@ public sealed partial class SettingsPage
             async Task Open(string dir)
             {
                 if (busy) return;
-                Busy(true);
+                Busy(true, browsing: true);
                 error.Text = "";
-                if (dir.Length > 0) path.Text = dir;
-                var (at, why) = await api.BrowseMusicFoldersAsync(dir);
+                var (at, why) = await picker.OpenAsync(dir);
                 if (at is null)
                 {
                     error.Text = why;
                     Busy(false);
                     return;
                 }
-                path.Text = at.Dir;
                 rows.Children.Clear();
                 if (at.Authorized.Count > 0) rows.Children.Add(FolderText("已授权给 TrackFerry", 12, faint: true));
                 foreach (var folder in at.Authorized) Choice(folder.Path, folder.Path);

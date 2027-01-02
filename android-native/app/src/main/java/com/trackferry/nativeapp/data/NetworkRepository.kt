@@ -1,6 +1,7 @@
 package com.trackferry.nativeapp.data
 
 import android.content.Context
+import android.os.SystemClock
 import androidx.compose.ui.graphics.Color
 import com.trackferry.nativeapp.core.DiagLog
 import com.trackferry.nativeapp.core.LyricsParser
@@ -45,13 +46,19 @@ import com.trackferry.nativeapp.network.HandoffPayload
 import com.trackferry.nativeapp.network.HandoffRefItem
 import com.trackferry.nativeapp.network.LiveEventClient
 import com.trackferry.nativeapp.network.LiveSnapshot
+import com.trackferry.nativeapp.network.AdminApiException
 import com.trackferry.nativeapp.network.RouteSelector
 import com.trackferry.nativeapp.network.baseUrlFor
+import com.trackferry.nativeapp.network.oneShot
+import com.trackferry.nativeapp.network.parseSpeakerTimerReply
 import com.trackferry.nativeapp.network.SongTech
 import com.trackferry.nativeapp.network.SpeakerControlState
 import com.trackferry.nativeapp.network.SpeakerHandoffSnapshot
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
@@ -241,7 +248,37 @@ class NetworkRepository(
         if (online != null && online.exceptionOrNull() !is java.io.IOException) return@withContext online
         val tree = readMirror(JSONObject().put("op", "folder_tree")) { apiService.readFolderTree(it, conn?.first.orEmpty()) }
             ?: return@withContext online ?: Result.failure(IllegalStateException("离线状态下暂无本地目录树"))
+        // 空镜像不能把网络超时变成“目录不可用”，也不能撤销已显示的预览。
+        if (!tree.available && online != null) return@withContext online
         Result.success(tree)
+    }
+
+    /** 离线沿用镜像的目录顺序，逐批补资料，避免一次传递整夹的 JSON。 */
+    internal suspend fun offlineFolderTracks(folder: FolderPlayback): List<Track> = withContext(Dispatchers.IO) {
+        val owner = ListSession()
+        awaitMirror()
+        owner.checkCurrent()
+        val revision = library.value.catalogRevision
+        val request = JSONObject().put("op", "folder_tracks").put("id", folder.id)
+            .put("recursive", folder.recursive).put("sort", folder.sort).put("ids_only", true)
+        val ids = readMirror(request) { input ->
+            input.beginArray()
+            val result = buildList { while (input.hasNext()) add(input.nextString()) }
+            input.endArray()
+            result
+        } ?: error("离线目录暂不可用")
+        val rows = ArrayList<Track>(ids.size)
+        while (rows.size < ids.size) {
+            ensureActive()
+            owner.checkCurrent()
+            val batch = ids.subList(rows.size, minOf(rows.size + 500, ids.size))
+            val tracks = tracksForPlaylist(batch)
+            check(revision == library.value.catalogRevision && tracks.size == batch.size &&
+                tracks.indices.all { tracks[it].id == batch[it] }) { "文件夹已更新，请刷新后再试" }
+            rows.addAll(tracks)
+        }
+        owner.checkCurrent()
+        rows
     }
 
     internal suspend fun loadFolderDetail(
@@ -270,10 +307,6 @@ class NetworkRepository(
             apiService.readFolder(it, mirrorBaseUrl(), conn?.second.orEmpty(), quality, null, if (recursive == null) onPreview else null)
         } ?: return@withContext logRead(online ?: Result.failure(IllegalStateException("找不到这个文件夹")),
             if (online == null) "离线" else "在线")
-        val count = if (recursive == true) detail.folder.totalTracks else detail.folder.directTracks
-        if (recursive != null && count > com.trackferry.nativeapp.core.ListRules.MAX_QUEUE) {
-            return@withContext Result.failure(IllegalArgumentException("一次最多播放 20,000 首，请选择子目录或较小的歌单"))
-        }
         val tracks = if (recursive == true) {
             mirrorTracks(JSONObject().put("op", "folder_tracks").put("id", folderId).put("recursive", true).put("sort", sort))
                 ?: return@withContext Result.failure(IllegalStateException("离线目录暂不可用"))
@@ -305,6 +338,7 @@ class NetworkRepository(
     private val onlineFavorites = ConcurrentHashMap<String, Track>()
     internal var onFavoriteConfirmed: (String, Boolean) -> Unit = { _, _ -> }
     internal var onWriteError: (String) -> Unit = {}
+    internal var onPlaylistQueued: (String, Track?) -> Unit = { _, _ -> }
 
     /** [source] 只看某一处的收藏，空的是全部。 */
     internal suspend fun readFavorites(limit: Int = 0, source: String = "", from: Int = 0): Result<ClientApiService.FavoritePage> = withContext(Dispatchers.IO) {
@@ -861,6 +895,11 @@ class NetworkRepository(
             response.getOrThrow()
         }
 
+        suspend fun reportOnlineProgress(key: String, play: Long, positionMs: Long): Boolean {
+            val (base, token) = connection()
+            return apiService.reportOnlineProgress(base, token, key, play, positionMs) && current()
+        }
+
         fun catalogBase(): String = connection().first
 
         /** 会话里的曲库歌缺少文件格式。按批补齐对应镜像的字段，后续播放仍取当前线路。 */
@@ -973,7 +1012,7 @@ class NetworkRepository(
                 }
             }
             if (homeAllowed) {
-                WriteResults.parse(session.request("POST", "/api/lists/playlist-writes", body.put("song", song)), ids)
+                WriteResults.playlists(session.request("POST", "/api/lists/playlist-writes", body.put("song", song)), ids)
             } else WriteResults(ids.map { id ->
                 val name = names[id] ?: id
                 try {
@@ -991,7 +1030,7 @@ class NetworkRepository(
             })
         } else {
             val songs = withContext(Dispatchers.Default) { playlistSongs(tracks) }
-            WriteResults.parse(session.request("POST", "/api/lists/playlist-writes/batch", body.put("songs", songs)), ids)
+            WriteResults.playlists(session.request("POST", "/api/lists/playlist-writes/batch", body.put("songs", songs)), ids)
         }
         session.checkCurrent()
         invalidatePlaylistTracks(results.targets.filter {
@@ -1053,7 +1092,7 @@ class NetworkRepository(
             val reply = confirmedWrite("POST", "/api/library/playlists/${encodePathSegment(playlistId)}/tracks", song).getOrThrow()
             if (reply.optBoolean("queued")) {
                 invalidatePlaylistTracks(setOf(playlistId))
-                onWriteError("正在转存，入库后自动加入歌单")
+                onPlaylistQueued(playlistId, track)
             } else if (reply.getBoolean("changed")) {
                 val keys = playlistKeys(listOf(playlistId))
                 if (track != null) {
@@ -1072,7 +1111,7 @@ class NetworkRepository(
         check(result.getString("error").isBlank()) { result.getString("error") }
         if (result.optInt("queued") > 0) {
             invalidatePlaylistTracks(setOf(playlistId))
-            onWriteError("正在转存，入库后自动加入歌单")
+            onPlaylistQueued(playlistId, track)
             return
         }
         if (result.optInt("changed") > 0) {
@@ -1286,7 +1325,11 @@ class NetworkRepository(
     private fun postAdminJson(baseUrl: String, token: String, method: String, path: String, body: JSONObject?): Result<JSONObject> {
         return runCatching {
             val media = "application/json; charset=utf-8".toMediaType()
-            val reqBody = body?.toString()?.toRequestBody(media)
+            val sleepTimer = path.startsWith("/api/devices/") && path.endsWith("/sleep-timer")
+            val reqBody = body?.toString()?.toRequestBody(media)?.let { payload ->
+                // 也禁止 OkHttp 按 503 Retry-After 自动重放改时或取消。
+                if (sleepTimer) payload.oneShot() else payload
+            }
             val builder = okhttp3.Request.Builder()
                 .url("${baseUrl.trimEnd('/')}$path")
                 .header("Authorization", "Bearer $token")
@@ -1301,15 +1344,19 @@ class NetworkRepository(
             val client = apiService.okHttpClient()
             val timeout = when {
                 path == "/api/lists/playlist-writes/batch" -> 105L
-                body?.optBoolean("wait_for_confirmation") == true || path.endsWith("/handoff") -> 30L
+                body?.optBoolean("wait_for_confirmation") == true || path.substringBefore('?').endsWith("/handoff") -> 30L
                 path.endsWith("/sync") || path == "/api/lists/netease" -> 65L
                 else -> 0L
             }
-            val transport = if (timeout > 0) client.newBuilder()
-                .readTimeout(timeout, java.util.concurrent.TimeUnit.SECONDS)
-                .callTimeout(timeout + 5, java.util.concurrent.TimeUnit.SECONDS).build() else client
+            val transport = when {
+                sleepTimer -> client.newBuilder().followRedirects(false).retryOnConnectionFailure(false).build()
+                timeout > 0 -> client.newBuilder().readTimeout(timeout, java.util.concurrent.TimeUnit.SECONDS)
+                    .callTimeout(timeout + 5, java.util.concurrent.TimeUnit.SECONDS).build()
+                else -> client
+            }
             transport.newCall(builder.build()).execute().use { resp ->
                 val text = resp.body?.string().orEmpty().trim()
+                if (sleepTimer) return@use parseSpeakerTimerReply(resp.code, text, resp.header("Content-Type"))
                 if (!resp.isSuccessful) throw com.trackferry.nativeapp.network.AdminApiException(
                     resp.code, com.trackferry.nativeapp.network.parseAdminApiException(resp.code, text).errorCode,
                     ClientApiService.extractErrorMessage(text, "HTTP ${resp.code}"),
@@ -2003,16 +2050,26 @@ class NetworkRepository(
         return apiService.coverUrl(baseUrl, rawCover)
     }
 
+    internal fun libraryStream(id: String, quality: String): String? {
+        if ((id.toLongOrNull() ?: 0L) <= 0L || isOffline) return null
+        val cfg = serverConfigProvider()
+        val base = routeStatusProvider().baseUrlFor(cfg) ?: return null
+        if (cfg.isSandboxMode || cfg.deviceToken.isBlank()) return null
+        return apiService.streamUrl(base, id, quality)
+    }
+
     /** 正式播放与预取共用。非标准曲库地址返回 null，空编码沿用服务端默认值。 */
     internal fun libraryAudio(track: Track, quality: String, codecPreference: String): LibraryAudio? {
         val id = track.libraryNumber()?.toString() ?: return null
         // 接力和播放记录有时只给编号，优先沿用本地曲库里的格式。
-        val wma = track.isLibraryWma || track.qualityLabel.isBlank() && getTrack(id)?.isLibraryWma == true
+        val song = if (track.qualityLabel.isBlank()) getTrack(id) ?: track else track
+        val wma = song.isLibraryWma
+        val audio = LibraryAudio.select(quality, song.qualityLabel.trim().substringBefore(' '), wma)
         val raw = track.streamUrl
         if (!raw.isNullOrBlank()) {
             val cfg = serverConfigProvider()
             val url = raw.toHttpUrlOrNull() ?: return null
-            if (url.fragment != null || url.queryParameterNames.any { it != "quality" && it != "codec" && !(wma && it == "wma") } ||
+            if (url.fragment != null || url.queryParameterNames.any { it != "quality" && it != "codec" && it != "originals" && !(wma && it == "wma") } ||
                 url.queryParameterValues("quality").size > 1 || url.queryParameterValues("codec").size > 1) return null
             val path = url.newBuilder().query(null).build()
             if (listOf(cfg.lanUrl, cfg.wanUrl).none { base ->
@@ -2020,13 +2077,11 @@ class NetworkRepository(
                 }) return null
             if (!wma && "codec" in url.queryParameterNames) {
                 val codec = url.queryParameter("codec").orEmpty().takeIf { it in listOf("", "aac", "mp3") } ?: return null
-                return LibraryAudio(quality, codec)
+                return audio.copy(codec = codec)
             }
         }
-        if (wma) return LibraryAudio.WmaMp3
-        // 只在转小的档位请求 AAC。无法转 AAC 时由服务端按原有规则回退。
-        val codec = if (quality != "original" && quality.isNotBlank() && codecPreference == "aac") "aac" else ""
-        return LibraryAudio(quality, codec)
+        return if (!wma && quality != "original" && quality.isNotBlank() && codecPreference == "aac")
+            audio.copy(codec = "aac") else audio
     }
 
     /** 在线取流会换源和记录不可播，只预取确定的曲库版本。自定义流、额外参数均走原播放路径。 */
@@ -2093,6 +2148,82 @@ class NetworkRepository(
         return if (raw.contains(':')) raw else "${track.sourceKey.ifBlank { "online" }}:$raw"
     }
 
+    // 短队列、整库和会话都只撤回原连接上已确认的那一次播放。旧服没有编号时不注册暂停。
+    private fun confirmedLoad(base: String, token: String, target: OutputTarget, reply: JSONObject,
+                              onUndo: ((suspend () -> Boolean) -> Unit)?, onSkipped: (Int) -> Unit) {
+        reply.optInt("skipped").takeIf { it > 0 }?.let(onSkipped)
+        if (onUndo == null) return
+        if (target.kind == OutputKind.XiaoAi) {
+            val run = reply.optLong("run_id").takeIf { it > 0 } ?: return
+            onUndo { apiService.pauseSpeakerHandoff(base, token, target.id, run).isSuccess }
+        } else {
+            val load = (reply.optJSONObject("command")?.opt("id") as? String)?.takeIf { it.isNotBlank() } ?: return
+            onUndo {
+                withContext(Dispatchers.IO) {
+                    postAdminJson(base, token, "POST", "/api/client/v1/outputs/${encodePathSegment(target.id)}/commands",
+                        JSONObject().put("action", "pause").put("load_id", load).put("wait_for_confirmation", true))
+                        .getOrNull()?.optBoolean("confirmed") == true
+                }
+            }
+        }
+    }
+
+    private suspend fun loadOutput(owner: ListSession, target: OutputTarget, body: JSONObject, total: Int = 0,
+                                   onUndo: ((suspend () -> Boolean) -> Unit)? = null,
+                                   onSkipped: (Int) -> Unit = {}): Boolean = withContext(Dispatchers.IO) {
+        check(homeAllowed) { "当前使用纯听模式" }
+        val (base, token) = resolveConnection() ?: error("未连接服务器")
+        owner.checkCurrent()
+        val id = encodePathSegment(target.id)
+        val path = if (target.kind == OutputKind.XiaoAi) "/api/devices/$id/handoff" else {
+            body.put("action", "load").put("wait_for_confirmation", true)
+            "/api/client/v1/outputs/$id/commands" + when {
+                total > ListRules.MAX_QUEUE -> "?total=$total"
+                body.optString("source") == "library_random" -> "?full_random=1"
+                else -> ""
+            }
+        }
+        val reply = postAdminJson(base, token, "POST", path, body).getOrThrow()
+        check(reply.optBoolean("confirmed")) { "目标未确认接力，原设备继续播放" }
+        confirmedLoad(base, token, target, reply, onUndo, onSkipped)
+        if (onUndo == null) owner.checkCurrent()
+        true
+    }
+
+    internal suspend fun playTvSource(target: OutputTarget, folder: FolderPlayback?, sort: String, track: Track?, mode: String) {
+        val source = if (folder != null) "folder" else if (track == null) "library_random" else "library"
+        val body = JSONObject().put("source", source).put("mode", mode).put("order", sort)
+        if (folder != null) {
+            body.put("source_id", folder.id).put("only", if (folder.recursive) "recursive" else "direct")
+                .put("from_start", folder.restart).put("playlist_id", folder.playbackId).put("session_ms", System.currentTimeMillis())
+            folder.saved?.let { body.put("position_ms", it.positionMs) }
+        }
+        (folder?.selected ?: track?.id)?.let {
+            val id = it.toLongOrNull()
+            check(id != null && id > 0) { "曲目已移走，请刷新" }
+            body.put("track_id", id)
+        }
+        val owner = ListSession()
+        // 旧服会静默忽略 full_random，只返回 500 首。沿用原来的随机会话，
+        // 直接交会话编号，避免先发一份短列表到电视。更早的无会话服务仍走原随机来源。
+        if (source == "library_random" && !target.tvFullRandom) {
+            PlaySessions(owner).library(sort, null, com.trackferry.nativeapp.model.PlayMode.Shuffle, null)?.let { view ->
+                body.remove("source")
+                body.put("from", JSONObject().put("session", view.getString("id")))
+                    .put("list", view.optString("list")).put("drift", false)
+            }
+        }
+        var undo: (suspend () -> Boolean)? = null
+        try {
+            // 阻塞的请求可能在取消后才确认。回到主线程之前先保留原连接上的撤回操作。
+            loadOutput(owner, target, body, onUndo = { undo = it })
+        } finally {
+            if (!currentCoroutineContext().isActive || !owner.current() || !homeAllowed) {
+                withContext(NonCancellable) { undo?.invoke() }
+            }
+        }
+    }
+
     suspend fun handoffToRemote(
         target: OutputTarget,
         queue: List<Track>,
@@ -2105,31 +2236,50 @@ class NetworkRepository(
         sessionMs: Long = 0L,
         explicitItems: List<HandoffRefItem>? = null,
         from: JSONObject? = null,
+        onUndo: ((suspend () -> Boolean) -> Unit)? = null,
+        onSkipped: (Int) -> Unit = {},
     ): Result<Boolean> {
         if (!homeAllowed) return Result.failure(IllegalStateException("当前使用纯听模式"))
-        if (index !in queue.indices || explicitItems != null && explicitItems.size != queue.size) {
+        if (queue.isEmpty() || index !in -1..queue.lastIndex || explicitItems != null && explicitItems.size != queue.size) {
             return Result.failure(IllegalArgumentException("队列已变化，请重新选择"))
         }
+        // -1 只用于整单。电视和播放会话仍接收真实位置。
+        val at = index.coerceAtLeast(0)
         if (from != null || queue.size > ListRules.MAX_QUEUE) {
             val owner = ListSession()
             return runCatching {
-                check(target.kind == OutputKind.XiaoAi || target.kind == OutputKind.Cast) {
-                    "电视最多接收 20,000 首，无法完整接力，原设备继续播放"
-                }
-                val source = from ?: JSONObject().put("session", PlaySessions(owner).save(
-                    queue, index, com.trackferry.nativeapp.model.PlayMode.entries.first { it.wire == mode }, positionMs,
-                ))
-                owner.checkCurrent()
-                check(homeAllowed) { "当前使用纯听模式" }
-                val body = JSONObject().put("from", source).put("mode", mode).put("position_ms", positionMs.coerceAtLeast(0))
+                check(target.kind != OutputKind.Local) { "请选择远端设备" }
+                val body = JSONObject().put("mode", mode).put("position_ms", positionMs.coerceAtLeast(0))
                     .put("playlist_id", playlistId).put("list", listName).put("drift", drift).put("session_ms", sessionMs)
-                val id = encodePathSegment(target.id)
-                val path = if (target.kind == OutputKind.XiaoAi) "/api/devices/$id/handoff" else {
-                    body.put("action", "load").put("wait_for_confirmation", true)
-                    "/api/client/v1/outputs/$id/commands"
+                if (target.kind == OutputKind.Tv) {
+                    if (from != null) body.put("from", from)
+                    else withContext(Dispatchers.Default) {
+                        val size = ListRules.MAX_QUEUE
+                        val offset = (at - size / 2).coerceIn(0, queue.size - size)
+                        val positions = if (mode == "shuffle") {
+                            val order = IntArray(queue.size) { it }
+                            order[0] = at
+                            order[at] = 0
+                            for (i in 1 until size) {
+                                val j = kotlin.random.Random.nextInt(i, order.size)
+                                val next = order[j]
+                                order[j] = order[i]
+                                order[i] = next
+                            }
+                            order
+                        } else null
+                        val refs = JSONArray()
+                        repeat(size) { refs.put(queue[positions?.get(it) ?: (offset + it)].songRef()) }
+                        body.put("items", refs).put("index", if (positions == null) at - offset else 0)
+                    }
+                    owner.checkCurrent()
+                    return@runCatching loadOutput(owner, target, body, if (from == null) queue.size else 0, onUndo)
                 }
-                check(owner.request("POST", path, body).optBoolean("confirmed")) { "设备未确认完整接力，原设备继续播放" }
-                true
+                body.put("from", from ?: JSONObject().put("session", PlaySessions(owner).save(
+                    queue, at, com.trackferry.nativeapp.model.PlayMode.entries.first { it.wire == mode }, positionMs,
+                )))
+                if (index == -1) body.put("index", -1)
+                loadOutput(owner, target, body, onUndo = onUndo, onSkipped = onSkipped)
             }
         }
         val (baseUrl, token) = resolveConnection()
@@ -2151,12 +2301,11 @@ class NetworkRepository(
         if (refItems.isEmpty()) {
             return Result.failure(IllegalStateException("当前没有可接力的曲目"))
         }
-        val safeIdx = index.coerceIn(0, (refItems.size - 1).coerceAtLeast(0))
         val payload = HandoffPayload(
             targetType = targetType,
             targetId = target.id,
             items = refItems,
-            index = safeIdx,
+            index = if (target.kind == OutputKind.Tv) at else index,
             positionMs = positionMs.coerceAtLeast(0L),
             mode = mode,
             listName = listName,
@@ -2164,11 +2313,8 @@ class NetworkRepository(
             sessionMs = sessionMs,
             drift = drift,
         )
-        // 小爱音箱优先走 /api/devices/{id}/handoff，等待音箱真正确认响起来才返回成功（1:1 对齐网页 SwitchOutput）
-        return if (target.kind == OutputKind.XiaoAi) {
-            apiService.speakerHandoffReceive(baseUrl, token, target.id, payload)
-        } else {
-            apiService.handoff(baseUrl, token, payload)
+        return apiService.handoff(baseUrl, token, payload, directSpeaker = target.kind == OutputKind.XiaoAi) { reply ->
+            confirmedLoad(baseUrl, token, target, reply, onUndo, onSkipped)
         }
     }
 
@@ -2256,12 +2402,71 @@ class NetworkRepository(
         }
     }
 
+    internal fun timerAllowed(id: String) = homeAllowed && !listeningProvider() &&
+        !serverConfigProvider().isSandboxMode && outputTargets.value.any {
+            it.id == id && it.kind == OutputKind.XiaoAi && it.speakerTimerAllowed
+        }
+
+    private val serversWithSpeakerTimers = ConcurrentHashMap.newKeySet<String>()
+
+    /** 面板绑定一台音箱和一条已确认的线路。切网后需重新读取版本。 */
+    internal inner class SpeakerTimerSession(val id: String, private val clock: () -> Long = SystemClock::elapsedRealtime) {
+        private val owner = ListSession()
+        private val epoch = homeGeneration.get()
+        private val serverId = routeStatusProvider().serverId
+        private val connection = resolveConnection()
+
+        fun current() = epoch == homeGeneration.get() && owner.current() && timerAllowed(id) &&
+            serverId == routeStatusProvider().serverId && connection == resolveConnection()
+
+        suspend fun request(minutes: Int? = null, expected: SpeakerTimer? = null): SpeakerTimer? = withContext(Dispatchers.IO) {
+            val (url, auth) = connection ?: error("未连接到 TrackFerry 服务端")
+            check(current())
+            ensureActive()
+            val body = minutes?.let {
+                require(it in 0..1440 && expected != null)
+                check(expected.writable(clock())) { "请先重新读取定时" }
+                JSONObject().put("minutes", it).put("expected_revision", expected.revision)
+            }
+            val sent = clock()
+            val result = postAdminJson(url, auth, if (body == null) "GET" else "POST",
+                "/api/devices/${encodePathSegment(id)}/sleep-timer", body)
+            val received = clock()
+            ensureActive()
+            check(current())
+            val failure = result.exceptionOrNull()
+            // 同一服务端换账号、线路或使用模式后，仍不能把缺失路由当成旧服。
+            if (failure is AdminApiException) {
+                when (failure.statusCode to failure.errorCode) {
+                    409 to "device_off", 404 to "no_device" -> serversWithSpeakerTimers.add(serverId)
+                    404 to "not_found" -> if (body == null && serverId !in serversWithSpeakerTimers) return@withContext null
+                }
+            }
+            val timer = SpeakerTimer.parse(result.getOrThrow())
+            serversWithSpeakerTimers.add(serverId)
+            if (minutes != null) {
+                if (timer.state == "failed") throw SpeakerTimerWriteFailed()
+                check(if (minutes == 0) timer.state == "idle" else timer.state == "active" && timer.revision != expected?.revision)
+            }
+            timer.copy(sampledAt = sent + (received - sent) / 2)
+        }
+
+        suspend fun pause(runId: Long, expected: SpeakerTimer?) = withContext(Dispatchers.IO) {
+            val (url, auth) = connection ?: error("未连接到 TrackFerry 服务端")
+            check(current())
+            ensureActive()
+            check(if (expected == null) serverId !in serversWithSpeakerTimers else !expected.running) { "请重新确认服务端定时" }
+            apiService.pauseSpeakerHandoff(url, auth, id, runId, expectedSleepRevision = expected?.revision).getOrThrow()
+        }
+    }
+
     suspend fun sendRemoteControl(
         target: OutputTarget,
         action: String,
         volume: Int? = null,
         mode: String? = null,
         positionMs: Long? = null,
+        mvRun: Long? = null,
     ): Result<JSONObject> {
         if (!homeAllowed) return Result.failure(IllegalStateException("当前使用纯听模式"))
         val (baseUrl, token) = resolveConnection()
@@ -2269,6 +2474,7 @@ class NetworkRepository(
         if (target.kind == OutputKind.Local) return Result.success(JSONObject())
         val body = JSONObject().apply {
             put("action", action)
+            if (mvRun != null && target.kind == OutputKind.XiaoAi) put("run_id", mvRun)
             if (volume != null) put("volume", volume.coerceIn(0, 100))
             if (!mode.isNullOrBlank()) put("mode", mode)
             if (positionMs != null) {

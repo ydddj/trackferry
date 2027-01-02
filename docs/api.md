@@ -47,6 +47,8 @@
 
 `POST /api/client/v1/update/app` 准备服务端当前版本的安装包，`GET /api/client/v1/update/app/file` 下载。安装包就绪时返回 SHA-256 和签名，下载响应支持 `Range`、`If-Range`，`ETag` 为包的 SHA-256。已登录的网页也可以准备和下载安装包。实时连接携带平台参数时，状态变化通过 `update` 事件发送。细节见 [原生客户端 API](openapi-client-v1.yaml)。
 
+`PUT /api/client/v1/online/progress` 供安卓手机和 Windows 在本机实际播放线上歌时使用，包括没有歌单的单曲。设备令牌鉴权，纯听成员也可用。请求示例为 `{"online":"test:1","play":7,"position_ms":5000}`。曲目键与取流引用去掉 `online:` 后相同，`play` 是客户端每次重新点歌分配的正整数。开始出声时和播放期间约每 5 秒报一次播放器位置。返回 `{"done":true}` 时这次播放可以停止报告。保存异步进行，结果以管理员在 `/api/storage` 看到的 `songs.last` 为准。旧服务端无此接口时播放照常。网页用播放会话的 `at`，电视和车机用 `/api/tv/v1/sync`，无需调用这个接口。
+
 `GET /api/client/v1/playlists/{id}` 的 `entries[].track` 与 `tracks[]` 都使用 `ClientTrack`。曲库歌曲带可选的 `media_version`，在线和暂不可播条目保持原有字段与顺序。
 
 ## 无需登录
@@ -69,23 +71,87 @@
 | `GET /api/commands?limit=&before=` | 点歌记录 |
 | `PATCH /api/commands/{id}` | 标注小爱当时的反应 |
 | `POST /api/route/try` `{"text":"播放晴天"}` | 试一句，不出声 |
-| `GET /api/intent` · `POST /api/intent` | 说法示例；解释一句话 |
+| `GET /api/intent` · `POST /api/intent` | GET 的 `not_music` 只列生效的预设词，`custom_not_music` 列自定义词，例句随设置更新。POST 传 `{"text":"播放睡前故事"}` 试说，命中时 `why` 为 `not_music`，`word` 是命中的词 |
 | `GET /api/devices` · `POST /api/devices/sync` · `PATCH /api/devices/{id}` | 音箱列表、同步、改模式、别名，或压住小爱的方式 `{"hush":"normal\|strong\|wait"}`。`in_account` 为 `false` 的音箱，`presence` 固定为 `offline`、`mode` 固定为 `off`，原来的设置仍保存在服务端。`deletable` 为 `true` 时可以删除：已不在账号中，或最近一次同步时小米返回的列表是空的。同步没读到音箱时也回 200，结果看 `sync.outcome`：`ok`、`empty`、`relink_required`、`error` |
 | `DELETE /api/devices/{id}` | 删除一台已不在账号中的音箱，连同它的设置、闹钟和立体声组合，仅管理员。删除前会重新向小米核对一次。成功返回 204；没有这台返回 404 `no_device`；还在账号里返回 409 `in_account`；小米账号没登录或已失效时没法核对，早已不在账号中的照样删除，其余返回 409 `not_checked`；没读到列表返回 502 `not_checked`。不成功时什么都不改 |
 | `POST /api/devices/{id}/takeover-test` | 接管测试，会出声 |
-| `GET·POST /api/devices/{id}/control` | 播放状态与音量。控制用 `{"action":"play\|pause\|stop\|next\|previous\|wake"}`、`{"action":"volume","volume":35}`、`{"action":"seek","position":毫秒,"run_id":播放记录ID}` 或 `{"action":"mode","mode":"order\|loop\|shuffle\|one"}`。`order` 顺序放完就停，`loop` 顺序循环。`run_id` 可选，控制端应传当前记录 ID。换歌后该定位返回 409。成功返回 204。播放中的定位要等音箱回读，暂停中的定位留到恢复播放时生效 |
+| `GET·POST /api/devices/{id}/control` | 播放状态与音量。停止按钮执行成功、听到停止口令、播完最后一首或插播结束后没有可继续的歌时，残留的暂停按空闲处理。可继续的歌曲仍显示暂停。缺少音频编号或进度为零仍可显示暂停，判断与 [Home Assistant](homeassistant.md#一台音箱) 一致。控制用 `{"action":"play\|pause\|stop\|next\|previous\|wake"}`、`{"action":"volume","volume":35}`、`{"action":"seek","position":毫秒,"run_id":播放记录ID}` 或 `{"action":"mode","mode":"order\|loop\|shuffle\|one"}`。`order` 顺序放完就停，`loop` 顺序循环。`run_id` 可选，控制端应传当前记录 ID。换歌后该定位返回 409。睡眠定时到点且已成功停歌后按空闲显示。停止仍在播放时会撤销标记。成功返回 204。播放中的定位要等音箱回读，暂停中的定位留到恢复播放时生效 |
+| `GET·POST /api/devices/{id}/sleep-timer` | [音箱睡眠定时](#音箱睡眠定时)，读取、设置、改时或取消。仅限已接管的小爱音箱 |
 | `GET·POST /api/devices/{id}/queue` | 播放列表；点一首放、移出。`GET` 的 `songs` 是“接下来”的一段，最多 60 首，`from` 指定从第几首（0 起）开始，`left` 是这段之后还有多少首 |
 | `POST /api/devices/{id}/play` | `source` 支持 `favorites`、`playlist`、`artist`、`album`、`folder`、`library`、`picks`、`track`、`online`、`songs`。`songs` 是一串在线歌按给的顺序放（搜索在线音源时按歌手、按专辑分出的一组）：`songs` 为 `[{key,title,artist}]`（最多 300 首），`list` 是列表名，`start` 是从第几首（0 起）开始，放完从头循环，不接随机。`id` 为歌单、专辑或线上歌曲，`name` 为歌手（专辑加 `order: "title"` 按歌名排，默认按曲目号），`track_ids` 为本次“随手翻到的”列表（最多 12 首）。`library` 是整个曲库，`order` 为 `added`（最近收录，默认）或 `name`。列表留在服务端，不限首数。列表可用 `track_id` 指定从哪首开始，`track` 用 `track_id` 指定单曲。单曲可用 `next: true` 排到下一首，曲库歌曲也可用 `last: true` 放到队尾。成功时若接替了另一台设备点的歌，返回里带 `took`（那台设备的名字）；队列里的 `by` 是点这首的设备名。 |
 | `GET·PUT /api/playing` `{"single":true,"pool":"library","hours":3}` | 连续播放的设置：`single` 点的歌放完是否随机接上，`pool` 为 `library` 或 `favorites`，`hours` 为 0 不限；没写的不变 |
 | `GET·PUT /api/listening` | 听歌识别：要不要读音箱的对话、多久读一次、没人说话时放慢、睡眠时段等，见[听歌识别](usage.md#听歌识别)；没写的不变 |
 | `GET·POST /api/devices/{id}/handoff` · `POST /api/devices/{id}/handoff/pause` | 音箱和电视、本机之间接力：取这台音箱现在的列表和进度；把列表接到这台音箱；接过去后暂停原来那次播放。列表超过 20,000 首时不给整份，返回 `whole: false`：加 `relay=1`，`items`、`tracks` 里只有正在放的那首；不加时两者为空、`index` 为 -1，正在放的那首写在 `current`，只用来显示，不能当整份接走。接这种列表时，用 `from` 代替 `items`；接本设备自己的[播放会话](#播放会话)时给 `{"session":"编号"}`；接别的输出时给：`{"output":"音箱ID 或 tv:设备ID","run_id":播放记录ID}`，来源是投屏时改传 `revision` 和 `entry`，可用 `swap` 换掉正在放的那首；来源已经换歌返回 409 `moved` |
 | `GET·PUT /api/voice-format` `{"mode":"mp3\|lossless\|custom","order":[…]}` | 点歌时同一录音先放哪种格式（管理员）。`custom` 时 `order` 必须正好是 `mp3`、`lossless`、`aac_ogg`、`hires` 四类；返回 `mp3_speakers` 是会转 MP3、不受这项影响的音箱 |
-| `GET·PUT /api/intent/non-music` `{"words":["米小圈"]}` | 非音乐放行词：返回 `builtin`、`custom` 和上限 `max`（200 个，每个最多 32 字）。修改需要管理员 |
+| `GET·PUT /api/intent/non-music` `{"words":["米小圈"],"off":["故事"]}` | 网页与原生客户端共用。GET 和 PUT 均返回全部预设 `builtin`、已关预设 `off`、自定义词 `custom` 和自定义上限 `max`（200 个，每个最多 32 字）。仅管理员可 PUT。`words` 整体替换自定义词，填入已关的预设词会将它加回。省略 `off` 保留原开关，传 `[]` 恢复全部预设，非预设词忽略。旧服务端没有 `off`，此时只提交 `words` |
 | `GET·POST /api/stereo` · `DELETE /api/stereo/{id}` | 立体声组合（管理员）：`lead_device_id` 主推、`peer_device_id` 配对、`play_api`（`url`、`music_type`、`music`）、`verified`。确认启用前必须选定 `play_api`；音箱已在别的组合里返回 `409 stereo_conflict` |
 | `POST /api/stereo/test` `{"device_id":"","peer_device_id":"","play_api":"url","source":"stereo_tone\|library"}` | 用指定的推流方式试听，会出声 |
 | `GET /api/takeover/runs?limit=&device_id=&keep_requests=1` | 最近 `limit` 条接管经过，新的在前。`song.auto` 为 `true` 的是音箱自己接着放的，插播的歌不算；升级前的记录没有这个字段。带 `keep_requests=1` 时，自己接着放的最多占一半，其他的不够时才多给，口令和手动点歌不会被挤出去。带 `device_id` 时只给这台音箱最近的，`keep_requests` 不起作用 |
 | `GET /api/observer` | 监听状态 |
 | `GET /api/live` | 实时事件（SSE）：`hello` 初始快照，`flow` 一条点歌的变化（从网页送来的带 `by`，点歌设备的名字；音箱自己接着放的带 `auto`），`pulse` 一次监听。与 `/api/client/v1/live` 一样，只有管理员收到口令和查找经过，普通成员从 `run.song` 和 `player` 读取歌曲和进度 |
+
+### 展开诊断
+
+管理员在接管记录或实时流转的 `run.diagnosis` 查看本次现场。旧记录没有该字段，`outcome`、`detail` 和 `steps` 仍可读。状态回读只能确认音箱报告在播，无法证明扬声器实际出声。一次请求也可能只取响应头或单个字节。只有完整响应实际传完，才标为全部取完。
+
+同样的可选字段还出现在小米账号 `account`、取歌地址自检回包、曲库同步 `library.last` 和分来源的 `parts[]`、音源 `sources[]`、投屏指令结果和部分错误回包中。只分享 `diagnosis.copy`。原有错误、曲名、路径和设备名称等字段不能作为脱敏文本复制。
+
+| 字段 | 含义 |
+|---|---|
+| `code`、`reason`、`evidence`、`advice` | 固定分类编号、结论、依据和操作建议 |
+| `fields`、`related` | 标签和值组成的二元数组列表。高亮与 `related` 同名的设置。设备和配置取自本次接管时，未上报的规格不推断 |
+| `timeline`、`copy` | 界面显示服务器当地时间、与上一步间隔和结果。连续相同的回读合并，复制文本保留每次回读及字节数 |
+| `action`、`button` | 可选操作和按钮名称。`address`、`xiaomi`、`speakers`、`search` 打开对应页面或设置，`scan`、`cast` 调用现有曲库同步、设备搜索接口。其余复测动作见下 |
+| `check` | 最近一次手动复测的诊断。原始现场保留，复制文本包含两次结果 |
+
+管理员点复测按钮时，向 `POST /api/devices/{id}/takeover-test` 发送 `{"source":"check","run_id":123,"action":"mp3"}`。只接受这台音箱原记录提供的动作。成功返回 200 和补上 `check` 的原诊断。`mp3` 取原记录的曲库编号，生成同曲 MP3 后为该音箱开启转换并测试。`tone` 改用内置提示音。这两项会打断音箱并出声。`probe` 用记录对应线路当前的地址验证 `/stream/`，仅验证服务器到自身，不代表音箱也能访问。普通测试仍返回 202。
+
+| 编号 | 结论与用户可做的下一步 |
+|---|---|
+| F01 | “这台音箱很可能放不了这首 24bit/96kHz 的 FLAC。”规格按原文件显示。先排除下发拒绝、文件未传完，再点“打开转换并重试”。只有同曲 MP3 复测确认在播才确认兼容性差异 |
+| F02 | “本机没有 ffmpeg，这次没有可代转的曲库服务器。”换用 `madrays/trackferry:ffmpeg` 并重建容器 |
+| F03 | “转换已开，但没拿到 MP3。”实际仍推了 FLAC，可换提示音测试 |
+| F04 | “这次没能生成可播放的 MP3。”下载原件验证 |
+| A00 | “音箱没有取歌地址，未发出播放指令。”去填取歌地址 |
+| A01 | “音箱连不到 TrackFerry，取歌地址填成了音箱自己（127.0.0.1 这类）。”去改取歌地址 |
+| A02 | “小米收到了播放指令，音箱却没来取歌。”自检当前取歌地址 |
+| A03 | “服务器没有收到取歌地址的 HTTP 回包。”有返回时显示具体 HTTP 状态或验证文件不符 |
+| A04 | “服务器已从取歌地址读回自己的验证文件。”仍需在音箱所在网络验证 |
+| X01 | “这次小米登录凭据不可用，无法继续控制音箱。”重新登录小米 |
+| X02 | “这次没能把播放指令发给音箱。”列出接口、回执和返回码，换提示音测试 |
+| T01 | “音箱来取了这首 MP3，但没读到在播状态。”格式按本次响应显示，换提示音对照 |
+| T02 | “最后一次取歌只传了 2.1 MB 就断开了。”列出实传和应传大小，换提示音验证 |
+| T03 | “取歌请求已到达，服务端返回 HTTP 502。”按实际状态码显示 |
+| S00 | “被更新的指令取代，本次接管已停止。”区分主动停止和交还小爱 |
+| S01 | “同一首歌转成 MP3 后已确认在播，原来的 FLAC 与这台音箱不兼容。”普通提示音复测只确认本次在播 |
+| S02 | “回读的播放编号与本次下发不同，已停止争抢音箱。” |
+| S03 | “提示音长 10 秒，音箱取了音频，没读到在播状态。”如果首次回读晚于整段时长，显示实际间隔。听见就算通过 |
+| L01 | “飞牛音乐同步未完成 · 请求超时”或“音乐文件夹有内容无法读取”等，按本次错误分类和目录计数显示，可重新同步 |
+| L02 | “飞牛音乐本轮跳过 2 首”或音乐文件夹的实际数量，按未收录清单处理 |
+| O01 | “网易云只返回试听片段。”按实际平台和失败结果显示，去搜索其他版本 |
+| C01 | “DLNA 在「发送音频地址」这一步失败。”显示实际设备类型、步骤及耗时，可重新搜索设备 |
+
+### 音箱睡眠定时
+
+`GET /api/devices/{id}/sleep-timer` 读取当前计划。与同路径下的 `control` 共用登录、家庭控制权限和路径前缀，音箱 ID 作为一个路径段转义。设备须仍在账号内、处于接管模式且允许接管。家庭成员共用每台音箱的一个计划。退出页面、切换目标、手机关机都不会取消。
+
+`POST` 同一路径提交 `{"minutes":15,"expected_revision":"0"}`。整数 1 到 1440 表示从现在起多少分钟后暂停，0 表示取消。省略 `expected_revision` 会直接修改当前计划。界面应带上最近读到的版本，收到 `409 revision_conflict` 时重读并提示用户，避免覆盖别人的更改。已到期等待执行或正在执行时，按旧版本改时或取消也返回这个冲突。纯听返回 `403 local_only`，未知音箱返回 `404 no_device`，未开放接管返回 `409 device_off`。
+
+两种请求成功均返回 200 和以下结构。时间是服务端 Unix 毫秒整数，版本为非空字符串，只比较是否相同。写入成功后再采样正整数 `server_now_ms`，倒计时用 `deadline_ms` 减去这个值。
+
+```json
+{"state":"active","server_now_ms":1800000000000,"deadline_ms":1800000900000,"revision":"example"}
+```
+
+- `idle` 表示没有计划、已取消或确认已停，截止时间为 0，版本为 `"0"`。
+- `active` 表示服务端已保存，`stopping` 表示到点后正在核实。每次重设都会更新版本。
+- `failed` 表示无法确认暂停，`message` 给出简述。保留原截止时间，允许取消或重新设置。
+
+到点前收到、到点后才准备好的播放、暂停和队列编辑请求会被拒绝，设备控制与队列接口返回 409。到点后新发起的手动操作正常执行。
+
+客户端用服务端时间校准倒计时，重新打开、切换目标或重连时刷新。到点只重读结果。旧版返回 404、405、网页内容或缺少有效快照，均不能认定已托管。安卓仅在首次确认支持定时之前，收到 GET 的 `404 not_found` 才允许使用手机计时。`409 device_off` 和 `404 no_device` 也表明定时接口存在。超时等结果未知时先重新读取，避免重复控制。
+
+安卓客户端的「播完本首」由客户端在曲尾执行，不能与同一音箱的分钟定时同时使用。在已支持服务端定时的版本上，暂停前先读取计划，只有 `idle` 或 `failed` 才向 `POST /api/devices/{id}/handoff/pause` 发送 `{"run_id":123,"expected_sleep_revision":"0"}`，版本必须是本次读到的非空字符串。服务端与改时共用同一把音箱控制锁。版本不符或计划处于 `active`、`stopping` 时返回 `409 revision_conflict`，不会向音箱发命令。歌曲已换返回 `409 moved`，成功返回 204。冲突后重读并提示，网络异常或失败后不可去掉条件重试。普通接力和已确认的旧版服务端仍只传 `run_id`。
 
 ### 传声
 
@@ -130,13 +196,23 @@
 
 音乐文件夹的 CUE 单曲使用普通曲目的接口和鉴权。原音质、时长、长度、Range 和 media_version 对应独立单曲。配置转码时只将这首的音频送入已有转码器。扫描报告在 skipped_by 和 skipped_some 说明未分轨的原因和示例。
 
+扩展音频格式按原件同步，`format` 为小写格式名。客户端同步曲目和 `/api/tech?track=` 可返回布尔值 `can_push`，表示目前可否推送至音箱、立体声或投屏。旧服务端缺少标记时仍可尝试，由服务端执行时复核。电视 App 播放和本机播放不受此标记限制。
+
+- 网页、电视的 audio 及客户端 stream、download 可用 `originals=opus,ape,wv` 声明能直接解码的格式，以逗号分隔。只在请求原音质且命中时给扩展格式原件。未声明时用 320k MP3，指定 128、192、320 时用对应码率的 MP3。预取、离线和播放须带同一声明。返回的 MIME、文件名和 ETag 对应实际字节，断点使用响应中的 ETag。转码失败返回 `502 no_audio` 和可显示的 `message`。
+- `/api/tech` 的 `compatibility` 表示这首歌有原件与兼容档的选择。省略档位和声明查询原规格，带上同样的声明或档位且已有副本时可查到副本规格和 `from`。
+- 音箱和投屏在入队前按可推送的副本过滤，返回的 `skipped` 是跳过的首数。重复曲目各占一位。接回本机时只会取得过滤后的队列。配对电视应用仍收完整列表。
+- 直接传队列时，`index` 是原列表下标，省略按 0 处理。整单从头放用 `index=-1`，进度为零，传播放会话 `from.session` 时也适用。音箱的 `source=songs` 用 `start=-1`。按来源播放整单时不传曲目编号和引用。指定的歌曲、断点或接力中的当前歌不能推送时返回 `409 cannot_push`，不换歌。目标确认播放后才停来源。
+- 安卓手机和 Windows 向旧服务端直接发送整单时，只有下标为 -1 且收到 HTTP 400 和 `bad_queue` 才改用 0 重试一次。1.34.0 会用 `from.session` 的当前位置覆盖请求下标，长列表无需重建会话。
+
 音乐文件夹的实体 WMA 和飞牛普通 WMA 按原件同步。`format` 为 `wma`，`media_version` 对应原件 ETag 去掉引号后的值。播放、预取和下载共用可选查询参数 `wma=original|mp3`，不影响其他格式、STRM 和分轨。
+
+`GET /api/library` 的 `library.last` 和 `library.progress` 中，`roots[].encrypted_wma` 是该目录已加密、无法播放的 WMA 数量，缺省为 0。为兼容旧客户端，这个数量包含在 `damaged` 里。扫描明细单列加密文件时，从 `damaged` 扣除它。
 
 - **播放**用 `/api/here/audio?track=`、`/api/tv/v1/audio?track=` 或 `/api/client/v1/stream/{ref}`。只有显式传 `wma=original` 且没选压缩码率才返回原件（`audio/x-ms-wma`）。省略参数的旧客户端、`wma=mp3` 或选了压缩码率的请求都取 MP3 320k，即使选了 AAC。
 - **下载**用 `/api/client/v1/download/{ref}`。默认返回原件，原音质加 `wma=mp3` 返回 MP3 320k。指定 `quality=128|192|320` 时按该码率返回 MP3。原件和各码率副本的 ETag 分开，续传时 `If-Range` 不匹配就从头取。兼容转码失败返回 `502 no_audio`，不回退原件。
 - **音质**用 `/api/tech?track=`。不选档时按 `origin`（`folder` 或 `feiniu`）和 `format` 判断普通 WMA，排除 `strm`、`cue`、`dts`。请求兼容播放规格且已有副本时返回 MP3 320k，`from` 说明原件。
 
-飞牛 CUE 分轨（含 WMA 整轨）和独立 DTS 仍需核验。同步报告的可选字段 `cue_pending` 表示待核验首数，多来源时飞牛的明细在 `parts`。核验失败的原因和例子在 `skipped_by`、`skipped_some`。
+飞牛 CUE 分轨和独立 DTS 同步完成即有曲目编号。第一次点播、预取或后台准备完成前，`size` 为零，`media_version` 缺省，`can_push` 为假。不要把零大小当成空文件。旧报告可有 `cue_pending`，不再用它判断入库状态。
 
 `/api/tech` 和 `/api/versions` 的音质信息中，`cue: true` 表示飞牛分轨，`dts: true` 表示独立 DTS，两者互斥。`from` 描述原文件，`missing_tail_ms` 只在缺尾时给出。这两类歌曲播放与下载都返回核验过的 MP3 320k，忽略其他有效音质档位。大小、时长和 Range 以实际单曲为准，`media_version` 对应单曲 ETag。取不到完整单曲时返回 502。
 
@@ -436,8 +512,8 @@
 | 接口 | 说明 |
 | --- | --- |
 | `GET /api/tv/devices` · `POST` · `PUT·DELETE /api/tv/devices/{id}` | 已配对和等待配对的电视；确认配对 `{"code":"电视上的六位码"}`；改名、撤销 |
-| `GET /api/tv/outputs` · `/api/tv/outputs/{id}/snapshot` | 在线的电视和它们在放什么；一台电视现在的列表和进度。投屏的列表超过 20,000 首时返回 400 `large_queue`；加 `from=N` 取从第 N 首（0 起，按列表原位置）开始的 60 首，加 `relay=1` 只返回正在放的那首和 `whole: false` |
-| `POST /api/tv/outputs/{id}/commands` · `GET·DELETE /api/tv/outputs/{id}/commands/{command}` | 给电视发一条播放或控制指令，返回 202 和指令编号；`load` 可带 `source`（同音箱的 `play`，含 `library`）或 `from`（同音箱接力）。投屏设备不限首数，配对的电视最多 20,000 首，从播放会话接过来的超长列表从当前这首起带这么多；查它的结果、取消 |
+| `GET /api/tv/outputs` · `/api/tv/outputs/{id}/snapshot` | 在线的电视和它们在放什么；一台电视现在的列表和进度。曲库歌曲在 `items[].format` 中带上格式，旧服务端缺少时可按编号查本机曲库。投屏的列表超过 20,000 首时返回 400 `large_queue`；加 `from=N` 取从第 N 首（0 起，按列表原位置）开始的 60 首，加 `relay=1` 只返回正在放的那首和 `whole: false` |
+| `POST /api/tv/outputs/{id}/commands` · `GET·DELETE /api/tv/outputs/{id}/commands/{command}` | 给电视发一条播放或控制指令，返回 202 和指令编号；`load` 可带 `source`（同音箱的 `play`，含 `library`）或 `from`（同音箱接力）。投屏设备不限首数，配对电视最多 20,000 首。超长的 `source` 和 `from` 按当前曲目取前后歌曲，随机时从整份抽取。下发的命令用 `total` 表示裁剪前的首数，`index` 是当前首在本次列表中的下标。直接上传 `items` 仍受原上限约束；查它的结果、取消 |
 | `GET /api/cast` · `POST /api/cast/scan` · `PUT /api/cast/{id}` `{"on":true}` | 局域网里找到的 DLNA、Chromecast 设备；重新搜索；打开或关掉一台 |
 
 ## Android TV
@@ -451,6 +527,20 @@ Android TV 使用独立的 HTTPS 端口（默认 `18562`）。`/api/tv/v1/info` 
 已配对设备可通过 `GET /api/tv/v1/tracks/{id}/favorite` 查收藏状态，通过同一路径的 `PUT` 设置 `{"on":true}` 或 `{"on":false}`，并用 `POST /api/tv/v1/playlists/{guid}/tracks` 把 `{"track_id":123}` 加入现有歌单。加入成功后返回 `changed`，歌曲已在歌单中时返回 `false`。
 
 榜单和网页同一份：`GET /api/tv/v1/charts` 列出平台和榜单，`GET /api/tv/v1/charts/{platform}` 给每张榜的 `summary`（曲库有几首），`GET /api/tv/v1/charts/{platform}/{key}` 给整张榜。每首带 `state`（`library`、`online`、`missing`）：曲库的歌带 `track`（和 `/queue` 里的歌同样的字段，不带文件路径），在线能放的带 `key` 和 `source`，按歌名去找的带 `by_name`。`POST /api/tv/v1/charts/{platform}/{key}/save` 用 `{"name":""}` 把榜单存成歌单。
+
+配对电视的 `load` 支持手机和 Windows 直接上传已选好的一段 `items`。查询参数 `total` 表示原队列总数，超过 20,000 首时保留重复位置，跳过已离库的非当前歌曲。当前歌曲失效时拒绝播放。使用 `source=library_random` 时，手机传 `full_random=1` 保留小曲库随机整轮的行为。电视首页不传。
+
+向电视或投屏设备接力时，给 `load` 指令加 `"wait_for_confirmation":true`，开播后返回 200 和 `{"confirmed":true,"command":{"id":"本次加载编号","state":"done"}}`。若来源已换歌、用户已取消或已换账号，可向原设备指令接口发送 `{"action":"pause","load_id":"本次回执中的 command.id","wait_for_confirmation":true}`。只撤回仍对应这次加载的条目，已换歌、已换队列或有新播放指令时返回 409。投屏还会核对设备回报的播放地址。旧服可能不识别 `load_id`，此时不能确认撤回。
+
+音箱接力 `POST /api/devices/{id}/handoff` 确认开播后返回 200 和 `{"confirmed":true,"run_id":123}`，撤回时向同一台音箱的 `handoff/pause` 发送 `{"run_id":123}`，成功返回 204。两类设备都只用本次回执的编号，缺编号或撤回失败时不得改用普通暂停。网页用当前登录的 Cookie，登录身份改变后不再发旧操作。
+
+电视队列相关的 `commands`、`handoff`、`sync` 和 `resolve` 请求上限为 2 MiB 加每条引用 1,536 字节，最多 20,000 条，整个请求硬上限 32 MiB。曲库歌只需编号，在线歌保留平台键、歌名和歌手。音箱单独的接力接口仍限 2 MiB。
+
+`GET /api/tv/v1/queue` 带 `window=1` 请求播放范围，返回可播总数 `total`。超过 20,000 首时，按 `track_id` 或 `online` 定位，未指定时按断点或从头开始。`from_start=1` 忽略断点，`shuffle=1` 从整份抽取并保留点选歌曲，强制顺序的列表仍按原序。返回的 `index` 从 0 起，指向本次 `tracks` 中的起点。`resume.index` 仍是原列表位置。浏览超长列表可另传 `browse=N`，按原序从下标 N 起取最多 500 首，返回 `from`。不传 `window` 时仍沿用旧接口。
+
+`GET /api/tv/v1/folders/{id}?track_from=N` 在本层超过 20,000 首时只返回从下标 N 开始的 500 首，`track_q` 按歌名查找，`track_from` 和 `track_total` 对应筛选后的起点和总数。子目录、视频和断点仍按整层返回。
+
+`source=library_random&window=1` 在曲库超过 20,000 首时从完整随机池抽取最多 20,000 首，沿用音源优先级和随机排除。小曲库仍最多 500 首。
 
 `GET /api/tv/v1/queue?source=random` 按[共享列表规则](../design/list-rules.json)返回最多 500 首随机歌曲，供电视在单曲后续播。关闭单曲续播时返回空列表。
 
@@ -486,3 +576,5 @@ Android TV 使用独立的 HTTPS 端口（默认 `18562`）。`/api/tv/v1/info` 
 | `POST /api/update/install` | 安装最新版本并重启 |
 | `PUT /api/update/early` `{"on":true}` | 飞牛应用包的「抢先更新」开关，其他部署方式返回 `409 no_early` |
 | `PUT /api/update/proxy` | 设置更新用的代理 `{"proxy": "http://192.168.1.2:7890"}`，空字符串为直接连接 |
+
+诊断包的 `runtime` 在导出时记录内存，单位均为字节，无法读取的项省略。Linux 的 `rss_bytes` 是进程当时的常驻内存。`heap_live_bytes` 是 Go 上次垃圾回收标记的存活对象大小，`heap_alloc_bytes` 包括尚未回收的对象，`heap_inuse_bytes` 还包括使用中的堆内存块里的空隙。`sys_bytes` 是 Go 向系统申请的总量，其中堆占 `heap_sys_bytes`，已归还系统的空闲堆占 `heap_released_bytes`。申请量不能直接当成常驻内存。导出不会主动触发垃圾回收。

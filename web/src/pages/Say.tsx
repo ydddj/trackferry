@@ -1,3 +1,4 @@
+import { useSession } from '../session';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api, type Guide, type Example, type Reading, type Route, type Shelf, type Track } from '../api';
 import type { Place } from '../nav';
@@ -41,8 +42,8 @@ function ways(songs: Song[]): Way[] {
   return [
     { key: 'full', name: '歌手和歌名', parts: [{ text: '播放', role: '口令' }, { text: a.artist, role: '歌手' }, { text: '的' }, { text: a.title, role: '歌名' }], note: '最准的说法，同名歌也不会放错', pic: a },
     { key: 'title', name: '只说歌名', parts: [{ text: '我想听', role: '口令' }, { text: b.title, role: '歌名' }], note: '好几位歌手都唱过时，先放公认的原唱；想听另一版就带上歌手', pic: b },
-    { key: 'artist', name: '听一位歌手', parts: [{ text: '播放', role: '口令' }, { text: c.artist, role: '歌手' }, { text: '的歌' }], note: '曲库里这位歌手的歌，随机一首接一首。想只放一首，在「设置 → 连续播放」里关掉', pic: c },
-    { key: 'any', name: '随便听听', parts: [{ text: '随便放', role: '口令' }, { text: '一首歌' }], note: '从曲库里随机挑一首。想一直放下去，在「设置 → 连续播放」里打开随机接着放' },
+    { key: 'artist', name: '听一位歌手', parts: [{ text: '播放', role: '口令' }, { text: c.artist, role: '歌手' }, { text: '的歌' }], note: '曲库里这位歌手的歌，随机一首接一首。想只放一首，在「设置 → 播放 → 连续播放」里关掉', pic: c },
+    { key: 'any', name: '随便听听', parts: [{ text: '随便放', role: '口令' }, { text: '一首歌' }], note: '从曲库里随机挑一首。想一直放下去，在「设置 → 播放 → 连续播放」里打开随机接着放' },
     { key: 'list', name: '连着听', parts: [{ text: '播放', role: '口令' }, { text: '我的收藏' }], note: '连着放我的收藏；说“播放某某歌单”就播那个歌单' },
     { key: 'control', name: '播放控制', parts: [{ text: '下一首', role: '口令' }], note: '暂停、继续由小爱自己做；连播时的上一首、下一首由我们换；说“停止”，连播就结束' },
   ];
@@ -123,13 +124,12 @@ function Openers({ guide, song }: { guide: Guide; song: Song }) {
 }
 
 interface Cut { key: string; say: string; who: string; after: 'same' | 'next' | 'stop' | 'out'; then: string }
-const cuts: Cut[] = [
+const commonCuts: Cut[] = [
   { key: 'chat', say: '今天天气怎么样', who: '小爱回答', after: 'same', then: '从断开的地方接着放' },
   { key: 'fav', say: '收藏这首歌', who: '报一声结果', after: 'same', then: '压住小爱的回答，报完结果歌接着放' },
   { key: 'ver', say: '换个版本', who: '找另一位歌手', after: 'next', then: '同一首歌，换人唱。也可以说“放某某的”' },
   { key: 'song', say: '再点一首', who: '去找新歌', after: 'next', then: '换成新的这首' },
   { key: 'stop', say: '停止', who: '小爱停下', after: 'stop', then: '安静下来，连播也结束。只想停一会儿就说“暂停”，用“继续播放”回来' },
-  { key: 'news', say: '播放新闻', who: '让给小爱', after: 'out', then: '音箱归小爱' },
 ];
 
 const heart = 'M10 16.6S1.4 11.6 1.4 5.9C1.4 3.3 3.4 1.4 5.8 1.4c1.8 0 3.3 1 4.2 2.6.9-1.6 2.4-2.6 4.2-2.6 2.4 0 4.4 1.9 4.4 4.5 0 5.7-8.6 10.7-8.6 10.7z';
@@ -141,7 +141,8 @@ const loud = (i: number, seed: number) => {
 const BARS = 112, CUT = 40, BACK = 60;
 
 /** What happens to a song when someone speaks over it: the sound itself, left to right. */
-function Over({ songs }: { songs: Song[] }) {
+function Over({ songs, word }: { songs: Song[]; word?: string }) {
+  const cuts: Cut[] = word ? [...commonCuts, { key: 'pass', say: `播放${word}`, who: '让给小爱', after: 'out', then: '音箱归小爱' }] : commonCuts;
   const [k, setK] = useState('chat');
   const c = cuts.find((x) => x.key === k)!;
   const a = songs[0] ?? plain, b = songs[1] ?? { title: '稻香', artist: '周杰伦' };
@@ -197,18 +198,19 @@ function Where() {
 
 /** What is started from a page, not by voice. */
 function Taps({ navigate }: { navigate: (p: Place) => void }) {
+  const { canSettings } = useSession();
   const list: { name: string; how: string; go: Place; to: string }[] = [
     { name: '把收藏、歌单送到音箱', how: '曲库页点收藏或歌单旁的播放键，选一台音箱。专辑和歌手页也有', go: { page: 'library' }, to: '去曲库' },
     { name: '点名字难念的歌', how: '搜索页切到「在线音源」，找到后点播放键', go: { page: 'search' }, to: '去搜索' },
-    { name: '一首放完接着放', how: '「连续播放」里把「单曲播完」选成继续随机放，从曲库随机接歌', go: { page: 'account' }, to: '去设置' },
-    { name: '到点就停', how: '「音箱自动续播时长」管所有连播，也可以不限', go: { page: 'account' }, to: '去设置' },
+    { name: '一首放完接着放', how: '「连续播放」里把「单曲播完」选成继续随机放，从曲库随机接歌', go: { page: 'account', id: 'playing' }, to: '去设置' },
+    { name: '到点就停', how: '「音箱自动续播时长」管所有连播，也可以不限', go: { page: 'account', id: 'playing' }, to: '去设置' },
     { name: '压住小爱的回答', how: '接管的音箱可选普通、加强、等小爱说完。还听得到就往后换一档', go: { page: 'speakers' }, to: '去音箱' },
     { name: '暂停、停止、调音量', how: '“此刻”选中音箱就能按，音箱页也有', go: { page: 'home' }, to: '去此刻' },
   ];
   return (
     <section className="taps">
       <h2>不用说，点一下</h2>
-      <ul>{list.map((x) => <li key={x.name}><button type="button" onClick={() => navigate(x.go)}><b>{x.name}</b><span>{x.how}</span><em>{x.to}</em></button></li>)}</ul>
+      <ul>{list.filter((x) => canSettings || !['account', 'speakers'].includes(x.go.page)).map((x) => <li key={x.name}><button type="button" onClick={() => navigate(x.go)}><b>{x.name}</b><span>{x.how}</span><em>{x.to}</em></button></li>)}</ul>
     </section>
   );
 }
@@ -247,14 +249,16 @@ function Remote({ guide }: { guide: Guide }) {
 
 /** What stays with the speaker's own assistant. */
 function Kept({ guide }: { guide: Guide }) {
+  const { canSettings } = useSession();
+  const known = new Set(shelves.flatMap((y) => y.words));
   const list = shelves.map((x, i) => {
-    const known = new Set(shelves.flatMap((y) => y.words));
     return { ...x, words: [...x.words.filter((w) => guide.not_music.includes(w)), ...(i === 0 ? guide.not_music.filter((w) => !known.has(w)) : [])] };
   }).filter((x) => x.words.length);
   const [at, setAt] = useState<Record<string, number>>({});
   return (
     <section className="kept">
       <h2><SourceIcon name="xiaomi" />这些还是小爱来</h2>
+      {!list.length && !guide.custom_not_music?.length && <p className="hint">当前没有生效的放行词。</p>}
       <ul>{list.map((x) => {
         const n = (at[x.key] ?? 0) % x.words.length;
         return (
@@ -267,9 +271,10 @@ function Kept({ guide }: { guide: Guide }) {
           </li>
         );
       })}</ul>
+      {canSettings && <a className="link" href="#/account/non-music">设置 → 小爱音箱 → 非音乐放行词</a>}
       {guide.custom_not_music && guide.custom_not_music.length > 0 && (
         <p className="hint" style={{ marginTop: 10 }}>
-          已自定义放行词：{guide.custom_not_music.join('、')}（可在「设置 → 语音与点歌 → 非音乐放行」调整）
+          已自定义放行词：{guide.custom_not_music.join('、')}
         </p>
       )}
     </section>
@@ -355,7 +360,7 @@ export function Say({ navigate }: { navigate: (p: Place) => void }) {
       </section>
 
       <section className="log say-more">
-        {guide && <><Talk guide={guide} /><Over songs={songs ?? []} /><Openers guide={guide} song={songs?.[0] ?? plain} /></>}
+        {guide && <><Talk guide={guide} /><Over songs={songs ?? []} word={guide.not_music[0]} /><Openers guide={guide} song={songs?.[0] ?? plain} /></>}
         <Where />
         <Taps navigate={navigate} />
         {guide && <><Remote guide={guide} /><Kept guide={guide} /></>}

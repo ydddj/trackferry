@@ -74,7 +74,10 @@ public sealed record OutputTarget(
     bool IsOnline,
     bool SupportsLossless,
     string? CurrentTrackTitle = null
-);
+)
+{
+    public bool CanTakeOverSpeaker { get; init; }
+}
 
 /// <summary>
 /// 单首曲目完整元数据。
@@ -101,7 +104,7 @@ public sealed record TrackItem(
     string PinyinInitials,
     int TrackNumber = 1,
     int Year = 2025,
-    double ReplayGainDb = 0.0,
+    double? ReplayGainDb = null,
     string MediaRevision = "",
     bool IsMissing = false,
     string EntryRef = "",
